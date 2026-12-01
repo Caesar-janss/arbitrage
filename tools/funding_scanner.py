@@ -250,10 +250,10 @@ def snapshot(fetcher, v: PerpVenue, meta_every_s: float = 3600.0) -> dict:
 def scan(venues: list, out: str, stop: threading.Event, fetcher, interval: float = 60.0, hours: Optional[float] = None,
          status_s: float = 600.0, min_free_gb: float = 5.0,
          free_bytes: Callable[[str], int] = lambda p: shutil.disk_usage(p).free, log: Callable[[str], None] = print,
-         flush_s: float = 30.0, max_rounds: Optional[int] = None) -> int:
+         flush_s: float = 30.0, max_rounds: Optional[int] = None, kind: str = "funding") -> int:
     os.makedirs(out, exist_ok=True)
     writer = md.HourlyWriter(out, "rounds", flush_s=flush_s,
-                             header=lambda: {"venues": [v.name for v in venues], "interval_s": interval, "kind": "funding"})
+                             header=lambda: {"venues": [v.name for v in venues], "interval_s": interval, "kind": kind})
     pool = cf.ThreadPoolExecutor(max_workers=len(venues))
     end = time.monotonic() + hours * 3600 if hours else None
     ok, fail, nb = Counter(), Counter(), Counter()
