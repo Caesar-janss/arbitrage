@@ -4,7 +4,11 @@ Diminta Jansen: "cek secara keseluruhan di mana celah yang belum kita cek". Doku
 belum diverifikasi, atau belum dibangun**, kenapa penting, cara mengeceknya, siapa yang bisa, dan prioritasnya. Sumber:
 semua laporan Tahap 2, audit 2026-11-12, dan log temuan.
 
-**Di mana kita berdiri (diperbarui 2026-11-23):** spot Binance ↔ Bitget taker-taker = no-go (5,8 hari, ≈ $11/hari batas
+**Di mana kita berdiri (diperbarui 2026-12-01):** perp spatial **ditutup** setelah 7 hari (konsentrasi 37 %, pesaing
+lebih cepat di koin penghasil; lihat `docs/STAGE2_PERP_STUDY.md` Keputusan). Jalur aktif: funding multi-venue
+(`docs/STAGE2_FUNDING_SCANNER.md`), maker Bitget + hedge Binance (simulasi), exchange lokal IDR. Batas ±4 minggu.
+
+**Sebelumnya (2026-11-23):** spot Binance ↔ Bitget taker-taker = no-go (5,8 hari, ≈ $11/hari batas
 atas). Perp spatial: 96 jam, simulasi yang membayar penutupan memberi $13,49/hari (optimistis, 192 posisi, NEAR 44 %),
 bukti pesaing lemah (23 % vs baseline 18 %); belum lolos kriteria durasi (≥ 7 hari) dan konsentrasi; belum gugur.
 Funding: 118 jam, semua koin net negatif setelah fee 22 bps (terbaik OP 11,4 %/tahun bruto).
@@ -108,3 +112,17 @@ pada data 7 hari (≥ 24–25 Nov). Setelah itu: B (ukur latensi dan isi order n
 dengan bukti pesaing rendah (G-3), selama ≥ 7 hari dan bukan satu rezim pasar saja: net simulasi ≥ 3× biaya infrastruktur
 (≈ $8/hari) dengan modal yang Anda siap pakai, dan porsi 10 episode terbesar < 30 %. Bila tidak tercapai, perp spatial
 ditutup seperti spot, dan sisa jalur adalah funding/carry (rendah, stabil, bergantung kondisi pasar).
+
+## 6. Keputusan 2026-12-01 dan jalur baru
+
+- Run 7 hari (`perp_study` 168,9 jam): $18,73 / $11,00 / $8,42 per hari pada L = 10 / 25 / 50 ms; 81 % dari dua kejadian;
+  10 posisi terbesar 37 %; OP (52 % dari total) diambil pesaing dengan p50 7,5 ms. Kriteria konsentrasi dan pesaing gagal →
+  **perp spatial ditutup**.
+- `pair_analysis` "$/hari sekali per episode" menghitung likuiditas yang sama berulang (B-14): bukan ukuran pendapatan.
+- Funding 13,6 hari: hanya OP net positif (+19,8 bps setelah fee, ±11 %/tahun bruto), konsisten dengan 4 hari sebelumnya.
+- Jansen memilih: **(1)** scanner funding semua perp USDT di Binance, Bitget, Bybit, OKX (akun KYC ada di keempatnya);
+  **(2)** simulasi maker Bitget + hedge taker Binance di rekaman 13 hari (data `~/md_perp` disimpan sampai selesai);
+  **(3)** exchange lokal IDR vs global (belum ada akun lokal; pengukuran memakai data publik).
+- Recorder perp dihentikan saat scanner funding terpasang (disk penuh ±13 Des pada ±6,5 GB/hari). `~/md` (spot, 17 GB)
+  boleh dihapus setelah jalur 2 selesai (G-26).
+- Kriteria berhenti: tanpa net positif pada **hari biasa** di atas biaya infrastruktur dalam ±4 minggu, proyek dihentikan.

@@ -66,6 +66,18 @@ hari. Fee dasar terverifikasi 2026-11-18 (`docs/GAP_REVIEW_2026-11-18.md` G-20).
 - Pada notional $10.000 per leg, OP ≈ $1.100/tahun bruto bila selisih bertahan; biaya VM + disk ≈ $1.080/tahun.
   Empat hari satu rezim, jadi sangat kasar.
 
+## 4c. Hasil 326,8 jam (2026-11-17 14:46Z → 12-01 05:36Z)
+
+- Settlement: Binance 655, Bitget 656.
+- **OP satu-satunya koin net positif**: selisih −1,04 bps/8 jam (long Binance / short Bitget), sama persis dengan 118 jam;
+  hold net **+19,8 bps** setelah fee 22 bps; 11,4 %/tahun bruto; balik modal 7,0 hari. Basis mark OP p10–p90 −8,4…+18,4 bps
+  (p50 +5,6).
+- Koin lain: BTC 3,3 %, LTC 3,8 %, AVAX 3,3 %, ARB 2,7 %, APT 2,5 %/tahun bruto; ADA, XRP, SOL, DOGE, WIF, LINK bruto
+  negatif atau nol. Flip lebih buruk (−32 sampai −468 bps).
+- Dengan leverage 2× per leg, OP ≈ 11 %/tahun dari modal: $1.000 → ±$110/tahun, $10.000 → ±$1.100/tahun, sebelum risiko
+  basis, likuidasi, dan dana di dua exchange. Tidak butuh latensi rendah. Pengamatan berlanjut di semua koin dan empat
+  venue lewat `docs/STAGE2_FUNDING_SCANNER.md`.
+
 ## 5. Tes
 
 `tools/tests/test_funding_analysis.py` (17 tes; pesan nyata dari md-tokyo untuk parser, pola waktu pergantian nyata untuk

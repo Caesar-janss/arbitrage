@@ -155,3 +155,15 @@ Mutation (`python3 -B`, `__pycache__` dibersihkan tiap mutan):
   total pembagi salah, heap tanpa batas).
 
 Suite penuh 194 tes hijau.
+
+## Jalur 1 — `tools/funding_scanner.py` (basis `678fc0d`)
+
+Tes ditulis dulu (merah: modul belum ada). Satu ekspektasi tes builder salah sebelum dijalankan: label yang melompat dua
+periode, settlement pertama tetap sah bila observasi terakhirnya segar (terlewat 2, bukan 3). Implementasi: 35/35 hijau
+pada putaran pertama, jadi kekuatan tes diukur dengan mutation. Tambahan tes batas: simbol `ETH-USDT`/`ETH_USDT`, perp
+tanpa jadwal (`nextFundingTime` 0) atau tanpa rate, tepat 1 settlement per paruh, `--last-hours` relatif ke data terbaru.
+
+Mutation (`python3 -B`, cache dibersihkan tiap mutan): 30/31 pada putaran pertama. Mutan selamat "since diabaikan"
+menunjuk filter waktu ganda (sebelum dan sesudah parse JSON; stempel baris = stempel round): filter sesudah parse dihapus,
+mutan pada filter yang tersisa tertangkap → 31/31. OKX ditambahkan setelah Jansen menyebut akun OKX: 2 tes merah dulu,
+lalu 5/5 mutan parser OKX tertangkap. Suite penuh hijau.
