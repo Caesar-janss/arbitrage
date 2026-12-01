@@ -26,7 +26,7 @@ Opsi laporan: `--min-turnover 5e6` (USD 24 jam di KEDUA venue), `--fee-rt-bps 22
 | Binance USDⓈ-M | `/fapi/v1/premiumIndex`, `/fapi/v1/ticker/bookTicker`, `/fapi/v1/ticker/24hr`; interval dari `/fapi/v1/fundingInfo` (per jam) | `lastFundingRate`, `nextFundingTime`, `markPrice`, `indexPrice`, `bidPrice`, `askPrice`, `quoteVolume`, `fundingIntervalHours` | VERIFIED di dokumen resmi 2026-12-01 |
 | Bitget USDT-FUTURES | `/api/v3/market/tickers?category=USDT-FUTURES`, `/api/v3/market/current-fund-rate?category=USDT-FUTURES` | `bid1Price`, `ask1Price`, `markPrice`, `indexPrice`, `turnover24h`; `fundingRate`, `fundingRateInterval`, `nextUpdate` | Field VERIFIED; "symbol kosong = semua simbol" belum dinyatakan eksplisit di dokumen → `--probe` |
 | Bybit linear | `/v5/market/tickers?category=linear` | `fundingRate`, `nextFundingTime`, `fundingIntervalHour`, `markPrice`, `indexPrice`, `bid1Price`, `ask1Price`, `turnover24h` | VERIFIED; perp USDC (`…PERP`) dan kontrak berjangka dibuang |
-| OKX SWAP | `/api/v5/public/funding-rate?instId=ANY`, `/api/v5/market/tickers?instType=SWAP`, `/api/v5/public/mark-price?instType=SWAP` | `fundingRate`, `fundingTime` (label periode berjalan), `nextFundingTime`, `bidPx`, `askPx`, `last`, `volCcy24h` (koin dasar), `markPx` | **UNVERIFIED** (halaman dokumen terlalu besar untuk dibaca); bila `--probe` gagal, ganti ke permintaan per instrumen |
+| OKX SWAP | `/api/v5/public/funding-rate?instId=ANY`, `/api/v5/market/tickers?instType=SWAP`, `/api/v5/public/mark-price?instType=SWAP` | `fundingRate`, `fundingTime` (label periode berjalan), `nextFundingTime`, `bidPx`, `askPx`, `last`, `volCcy24h` (koin dasar), `markPx` | Dokumen tidak terbaca (terlalu besar); **VERIFIED oleh `--probe` di md-tokyo 2026-12-01**: 543 perp, BTC/ETH konsisten dengan venue lain |
 
 Kontrak "1000PEPE" dipetakan ke token (PEPE) dan harga dibagi pengali, jadi venue dengan dan tanpa pengali bisa
 dibandingkan. Ticker yang sama tetapi token berbeda (umum di koin ekor) dibuang lewat filter identitas (§3).
@@ -63,3 +63,15 @@ Bila tidak ada, jalur 1 ditutup.
 `tools/tests/test_funding_scanner.py` (37 tes; parser dengan field dari dokumen resmi, scanner dengan fetcher palsu,
 settlement, out-of-sample, filter, laporan, CLI). Mutation 31/31 + 5/5 (OKX) tertangkap
 (`docs/review/stage2/REGRESSION_LOG.md`).
+
+## 7. Probe pertama di md-tokyo (2026-12-01)
+
+| Venue | Perp USDT | Interval (jam: koin) | Latensi panggilan |
+|---|---|---|---|
+| Binance | 873 | 1: 5, 4: 448, 8: 420 | 104 ms |
+| Bitget | 901 | 1: 5, 4: 372, 8: 524 | 174 ms |
+| Bybit | 846 | 1: 7, 4: 372, 8: 467 | 57 ms |
+| OKX | 543 | 1: 2, 4: 214, 8: 327 | 156 ms |
+
+Contoh BTC: funding Binance +0,92, Bitget −0,43, Bybit +1,00, OKX +0,67 bps/8 jam; mark 60.647,7 / 60.650,0 / 60.657,0 /
+60.649,8; turnover 24 jam $15,5 / 3,6 / 6,5 / 8,5 miliar. Semua venue settle berikutnya 16:00Z.

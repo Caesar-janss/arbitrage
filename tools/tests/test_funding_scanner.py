@@ -118,7 +118,7 @@ class ParserTest(unittest.TestCase):
         self.assertIsNone(q["SOL"][5])
 
     def test_okx_uses_the_current_period_settlement_and_derives_the_interval(self):
-        # UNVERIFIED shape (OKX docs page too large to read 2026-12-01): `--probe` on the VM confirms or refutes it
+        # shape verified by `--probe` on md-tokyo 2026-12-01 (the OKX docs page was too large to read)
         fund = {"code": "0", "data": [
             {"instId": "BTC-USDT-SWAP", "fundingRate": "0.0001", "fundingTime": str(self.NEXT),
              "nextFundingTime": str(self.NEXT + 8 * H)},
