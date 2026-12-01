@@ -77,3 +77,25 @@ bila hanya separuh order terisi, hasilnya ±$3–9/hari, sekitar biaya VM.
 **Selisih antar alat (belum diverifikasi).** `pair_analysis` melaporkan ETH $461,61/hari (feed normal, satu kali silang)
 sedangkan simulasi hanya 3 posisi ETH dalam 4 hari. Hipotesis: angka ETH didominasi beberapa episode besar (porsi 10
 terbesar 66 %). `pair_analysis` §2c dibuat untuk memeriksanya pada putaran berikutnya.
+
+**168,9 jam (2026-11-23 11:05Z → 11-30 11:59Z), dengan rincian baru.**
+
+| Ukuran | Hasil |
+|---|---|
+| Simulasi L = 10 / 25 / 50 ms | $18,73 / $11,00 / $8,42 per hari (258 / 175 / 144 posisi; 155 / 262 / 279 terlewat) |
+| Per hari (UTC) | 23 Nov (sebagian) $34,06; 24: $3,81; 25: $6,50; 26: $2,68; 27: $0,67; **28: $72,94**; 29: $11,14; 30 (sebagian): $0 |
+| Konsentrasi | 10 posisi terbesar **37 %** (L = 25: 49 %); OP 52 % dari total; tanpa OP $9,03/hari |
+| Pesaing (semua) | diambil 29 %, ≤ 10 ms 13 %; trade sisi itu 32 % vs baseline 25 % |
+| Pesaing di koin penghasil | OP p50 7,5 ms, 17 % ≤ 10 ms, 33 % vs 21 %; NEAR p50 7,2 ms, 50 % vs 23 %; WIF p50 3,2 ms, 47 % vs 23 % |
+
+Dua kejadian (23 Nov ±13:56Z, beberapa koin bergerak bersamaan; 28 Nov 22:02–23:15Z, OP) memberi 81 % total. Median hari
+penuh ±$5/hari, di bawah ambang $8 dan setara biaya VM.
+
+## Keputusan (2026-12-01)
+
+Terhadap kriteria go yang ditetapkan sebelum data ini: lolos nominal pada net ($ per hari di L ≤ 50 ms) dan durasi, **gagal
+pada konsentrasi (37 % > 30 %) dan pesaing** (koin penghasil utama diambil pemain yang lebih cepat dari L = 10 ms). Hari
+biasa tidak menutup biaya; hasil datang dari kejadian langka. **Perp spatial taker-taker Binance ↔ Bitget ditutup**,
+seperti spot. Jansen memilih jalur berikut (2026-12-01): (1) funding carry multi-venue (`docs/STAGE2_FUNDING_SCANNER.md`),
+(2) maker di Bitget + hedge taker di Binance, disimulasikan di rekaman yang sudah ada, (3) exchange lokal IDR vs global.
+Batas waktu ketiganya ±4 minggu; tanpa net positif pada hari biasa di atas biaya infrastruktur, proyek dihentikan.

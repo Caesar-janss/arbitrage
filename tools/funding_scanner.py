@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""
+ArbEngine — funding scanner (Stage 2, path 1): which coin, on which PAIR of venues, pays a funding difference that
+persists long enough to cover the fee of opening and closing a hedged position? Stdlib only, public REST only, no API
+key, never trades.
+
+  python3 tools/funding_scanner.py --probe                          # hit every venue once, show what parses (run first)
+  python3 tools/funding_scanner.py --out ~/fscan                    # one snapshot of all USDT perps every 60 s
+  python3 tools/funding_scanner.py --report ~/fscan --last-hours 336   # rank coin x venue pairs, out of sample
+
+Why REST and not the recorder: funding is decided over hours, not milliseconds. One request per venue per minute covers
+EVERY USDT perpetual (hundreds of coins) for tens of MB per day, where the WebSocket recorder used ≈ 6.5 GB/day for
+15 coins.
+
+Every --interval seconds all venues are fetched in parallel and ONE line is written per round:
+  {"t": round_ns, "v": {venue: {"t0", "t1", "q": {BASE: ROW}} | {"t0", "t1", "err"}}}
+  ROW = [rate, next_settlement_ms, interval_h, mark, index, bid, ask, turnover_24h_usd]   (prices per ONE token)
+Only bases listed on at least two venues in that round are kept. Files: <out>/rounds/<YYYYmmdd-HH>_<k>.tsv.gz (the
+recorder's writer and reader). "1000PEPE" style contracts are mapped to the token and prices divided by the multiplier.
+
+Settlement: a venue labels the current period with its settlement time T and switches the label shortly AFTER T (B-13).
+The settled rate is the last observation still carrying label T, if it was seen within SETTLE_FRESH_MS before T and at
+most ROLL_GRACE_MS after T; otherwise the settlement is counted as missed (never guessed).
+
+Report (no hindsight): the window is split in two halves. For each coin and venue pair the side (short the venue that
+pays more, long the other) is chosen from the FIRST half and evaluated on the SECOND half only. Funding accrues per hour
+(sum of settled rates / hours they cover), so 1 h, 4 h and 8 h venues compare correctly. Excluded: thin markets (24 h
+turnover below --min-turnover on either venue), different tokens behind one ticker (median mark basis beyond
+--max-dev-bps), and pairs with fewer than 2 settlements per venue per half.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import re
+import shutil
+import signal
+import ssl
+import statistics
+import sys
+import threading
+import time
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from itertools import combinations
+from typing import Callable, Optional
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import md_recorder as md  # noqa: E402  (HourlyWriter, read_file, file naming)
+import spread_scanner as ss  # noqa: E402  (Fetcher: keep-alive HTTPS + gzip, keep_shared)
+
+QUOTE = "USDT"
+EXIT_DISK_FULL = 3
+H_MS = 3_600_000
+DAY_MS = 24 * H_MS
+DEFAULT_INTERVAL_H = 8.0
+SETTLE_FRESH_MS = 10 * 60_000         # last old-label observation must be at most this long before T
+ROLL_GRACE_MS = 5 * 60_000            # ... and at most this long after T (a label stuck longer is not trusted)
+R_RATE, R_NEXT, R_INT, R_MARK, R_INDEX, R_BID, R_ASK, R_TURN = range(8)
+_MULT = re.compile(r"^(1000000|100000|10000|1000|1M)([A-Z].*)$")
+
+
+def _f(x) -> Optional[float]:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if v == v and v not in (float("inf"), float("-inf")) else None
+
+
+def _pos(x) -> Optional[float]:
+    v = _f(x)
+    return v if v is not None and v > 0 else None
+
+
+def norm_base(sym, quote: str = QUOTE) -> Optional[tuple]:
+    """("PEPE", 1000) for "1000PEPEUSDT"; None for dated contracts, other quotes and garbage."""
+    if not isinstance(sym, str) or not sym.endswith(quote) or "_" in sym or "-" in sym:
+        return None
+    base = sym[:-len(quote)]
+    if not base:
+        return None
+    m = _MULT.match(base)
+    if m:
+        return m.group(2), 1_000_000 if m.group(1) == "1M" else int(m.group(1))
+    return base, 1
+
+
+def _row(rate, next_ms, int_h, mark, index, bid, ask, turn, mult) -> Optional[list]:
+    rate, next_ms = _f(rate), _f(next_ms)
+    if rate is None or not next_ms or next_ms <= 0:
+        return None                                         # no funding or no settlement time: not a live perpetual
+    px = [None if v is None else v / mult for v in (_pos(mark), _pos(index), _pos(bid), _pos(ask))]
+    return [rate, int(next_ms), _pos(int_h) or DEFAULT_INTERVAL_H, *px, _pos(turn)]
+
+
+def _items(j, *keys) -> list:
+    for k in keys:
+        j = j.get(k) if isinstance(j, dict) else None
+    return j if isinstance(j, list) else []
+
+
+def _js(js, n: int) -> list:
+    js = list(js or [])
+    return (js + [None] * n)[:n]
+
+
+# ── venue adapters. Field names VERIFIED on the official doc pages 2026-12-01; `--probe` on the VM is the ground truth ─
+def parse_binance_info(j) -> dict:
+    """/fapi/v1/fundingInfo: only symbols whose interval or cap was adjusted; everything else is 8 h."""
+    out = {}
+    for r in j if isinstance(j, list) else []:
+        h = _pos(r.get("fundingIntervalHours")) if isinstance(r, dict) else None
+        if h:
+            out[str(r.get("symbol"))] = h
+    return out
+
+
+def parse_binance(js, meta=None) -> dict:
+    """[/fapi/v1/premiumIndex, /fapi/v1/ticker/bookTicker, /fapi/v1/ticker/24hr] (all symbols each)."""
+    prem, book, t24 = _js(js, 3)
+    bk = {r.get("symbol"): r for r in (book if isinstance(book, list) else []) if isinstance(r, dict)}
+    tv = {r.get("symbol"): r.get("quoteVolume") for r in (t24 if isinstance(t24, list) else []) if isinstance(r, dict)}
+    out = {}
+    for r in prem if isinstance(prem, list) else []:
+        if not isinstance(r, dict):
+            continue
+        sym = r.get("symbol")
+        nb = norm_base(sym)
+        if not nb:
+            continue
+        b = bk.get(sym, {})
+        row = _row(r.get("lastFundingRate"), r.get("nextFundingTime"), (meta or {}).get(sym), r.get("markPrice"),
+                   r.get("indexPrice"), b.get("bidPrice"), b.get("askPrice"), tv.get(sym), nb[1])
+        if row:
+            out[nb[0]] = row
+    return out
+
+
+def parse_bitget(js, meta=None) -> dict:
+    """[/api/v3/market/tickers?category=USDT-FUTURES, /api/v3/market/current-fund-rate?category=USDT-FUTURES]. Rate,
+    interval and next settlement come from current-fund-rate; a symbol without it is skipped (no settlement time)."""
+    tick, fund = _js(js, 2)
+    fr = {r.get("symbol"): r for r in _items(fund, "data") if isinstance(r, dict)}
+    out = {}
+    for r in _items(tick, "data"):
+        if not isinstance(r, dict):
+            continue
+        sym = r.get("symbol")
+        nb, f = norm_base(sym), fr.get(sym)
+        if not nb or not f:
+            continue
+        rate = f.get("fundingRate") if _f(f.get("fundingRate")) is not None else r.get("fundingRate")
+        row = _row(rate, f.get("nextUpdate"), f.get("fundingRateInterval"), r.get("markPrice"), r.get("indexPrice"),
+                   r.get("bid1Price"), r.get("ask1Price"), r.get("turnover24h"), nb[1])
+        if row:
+            out[nb[0]] = row
+    return out
+
+
+def parse_bybit(js, meta=None) -> dict:
+    """[/v5/market/tickers?category=linear]: USDT perpetuals only (USDC "PERP" and dated futures dropped)."""
+    (tick,) = _js(js, 1)
+    out = {}
+    for r in _items(tick, "result", "list"):
+        if not isinstance(r, dict):
+            continue
+        nb = norm_base(r.get("symbol"))
+        if not nb:
+            continue
+        row = _row(r.get("fundingRate"), r.get("nextFundingTime"), r.get("fundingIntervalHour"), r.get("markPrice"),
+                   r.get("indexPrice"), r.get("bid1Price"), r.get("ask1Price"), r.get("turnover24h"), nb[1])
+        if row:
+            out[nb[0]] = row
+    return out
+
+
+def parse_okx(js, meta=None) -> dict:
+    """[/api/v5/public/funding-rate?instId=ANY, /api/v5/market/tickers?instType=SWAP, /api/v5/public/mark-price?instType=SWAP].
+    UNVERIFIED (the OKX doc page was too large to read): `instId=ANY` returning every perpetual, `fundingTime` = settlement
+    of the current period (the label), interval = nextFundingTime - fundingTime, `volCcy24h` in base currency for
+    derivatives (turnover = volCcy24h x last). `--probe` on the VM decides."""
+    fund, tick, mark = _js(js, 3)
+    tk = {r.get("instId"): r for r in _items(tick, "data") if isinstance(r, dict)}
+    mk = {r.get("instId"): r.get("markPx") for r in _items(mark, "data") if isinstance(r, dict)}
+    out = {}
+    for r in _items(fund, "data"):
+        if not isinstance(r, dict):
+            continue
+        inst = r.get("instId")
+        if not isinstance(inst, str) or not inst.endswith("-USDT-SWAP"):
+            continue
+        nb = norm_base(inst[:-len("-USDT-SWAP")] + QUOTE)
+        if not nb:
+            continue
+        T, T2 = _f(r.get("fundingTime")), _f(r.get("nextFundingTime"))
+        int_h = (T2 - T) / H_MS if T and T2 and T2 > T else None
+        t = tk.get(inst, {})
+        last, vol = _pos(t.get("last")), _pos(t.get("volCcy24h"))
+        row = _row(r.get("fundingRate"), T, int_h, mk.get(inst), None, t.get("bidPx"), t.get("askPx"),
+                   vol * last if vol and last else None, nb[1])
+        if row:
+            out[nb[0]] = row
+    return out
+
+
+@dataclass
+class PerpVenue:
+    name: str
+    host: str
+    paths: tuple
+    parse: Callable
+    meta_path: Optional[str] = None
+    meta_parse: Optional[Callable] = None
+    port: int = 443
+    meta: dict = field(default_factory=dict)
+    meta_t: float = 0.0
+
+
+def default_venues() -> list:
+    return [
+        PerpVenue("binance", "fapi.binance.com",
+                  ("/fapi/v1/premiumIndex", "/fapi/v1/ticker/bookTicker", "/fapi/v1/ticker/24hr"), parse_binance,
+                  "/fapi/v1/fundingInfo", parse_binance_info),
+        PerpVenue("bitget", "api.bitget.com", ("/api/v3/market/tickers?category=USDT-FUTURES",
+                                               "/api/v3/market/current-fund-rate?category=USDT-FUTURES"), parse_bitget),
+        PerpVenue("bybit", "api.bybit.com", ("/v5/market/tickers?category=linear",), parse_bybit),
+        PerpVenue("okx", "www.okx.com", ("/api/v5/public/funding-rate?instId=ANY", "/api/v5/market/tickers?instType=SWAP",
+                                         "/api/v5/public/mark-price?instType=SWAP"), parse_okx),
+    ]
+
+
+def snapshot(fetcher, v: PerpVenue, meta_every_s: float = 3600.0) -> dict:
+    t0 = time.time_ns()
+    try:
+        if v.meta_path and (not v.meta or time.monotonic() - v.meta_t > meta_every_s):
+            v.meta, v.meta_t = v.meta_parse(fetcher.get(v, v.meta_path)), time.monotonic()
+        q = v.parse([fetcher.get(v, p) for p in v.paths], v.meta)
+        if not q:
+            raise RuntimeError("0 perps parsed (field names changed?)")
+        return {"t0": t0, "t1": time.time_ns(), "q": q}
+    except Exception as e:                                  # isolate: one venue failing never stops a round
+        return {"t0": t0, "t1": time.time_ns(), "err": f"{type(e).__name__}: {e}"[:300]}
+
+
+# ── recording ──────────────────────────────────────────────────────────────────────────────────────────────────────
+def scan(venues: list, out: str, stop: threading.Event, fetcher, interval: float = 60.0, hours: Optional[float] = None,
+         status_s: float = 600.0, min_free_gb: float = 5.0,
+         free_bytes: Callable[[str], int] = lambda p: shutil.disk_usage(p).free, log: Callable[[str], None] = print,
+         flush_s: float = 30.0, max_rounds: Optional[int] = None) -> int:
+    os.makedirs(out, exist_ok=True)
+    writer = md.HourlyWriter(out, "rounds", flush_s=flush_s,
+                             header=lambda: {"venues": [v.name for v in venues], "interval_s": interval, "kind": "funding"})
+    pool = cf.ThreadPoolExecutor(max_workers=len(venues))
+    end = time.monotonic() + hours * 3600 if hours else None
+    ok, fail, nb = Counter(), Counter(), Counter()
+    last_err: dict = {}
+    t_status = time.monotonic()
+    nxt = time.monotonic()
+    rounds, code = 0, 0
+    writer.meta(time.time_ns(), "start", venues=[v.name for v in venues], interval_s=interval)
+    try:
+        while not stop.is_set() and (max_rounds is None or rounds < max_rounds):
+            if end and time.monotonic() >= end:
+                log("scan time reached")
+                break
+            if free_bytes(out) < min_free_gb * 1e9:
+                log(f"STOP: less than {min_free_gb} GB free on the data disk")
+                code = EXIT_DISK_FULL
+                break
+            t_round = time.time_ns()
+            futs = {v.name: pool.submit(snapshot, fetcher, v) for v in venues}
+            snaps = {}
+            for name, fu in futs.items():
+                try:
+                    snaps[name] = fu.result(timeout=max(5.0, interval * 0.8))
+                except cf.TimeoutError:
+                    snaps[name] = {"t0": t_round, "t1": time.time_ns(), "err": "slower than the round"}
+            ss.keep_shared(snaps)
+            writer.write(t_round, json.dumps({"t": t_round, "v": snaps}, separators=(",", ":")))
+            writer.flush_if_due()
+            rounds += 1
+            for name, s in snaps.items():
+                if "err" in s:
+                    fail[name] += 1
+                    last_err[name] = s["err"]
+                else:
+                    ok[name] += 1
+                    nb[name] = len(s["q"])
+            if time.monotonic() - t_status >= status_s:
+                t_status = time.monotonic()
+                log(f"[{md.utc(time.time_ns())}] " + " | ".join(
+                    f"{v.name} {ok[v.name]}/{ok[v.name] + fail[v.name]} ok {nb[v.name]} coins" for v in venues)
+                    + f" | disk {writer.size() / 1e6:.0f} MB, free {free_bytes(out) / 1e9:.0f} GB")
+                for name, e in last_err.items():
+                    log(f"  {name} error: {e}")
+                ok.clear(), fail.clear(), last_err.clear()
+            nxt += interval
+            delay = nxt - time.monotonic()
+            if delay < 0:                                   # a slow round: skip ahead, never burst to catch up
+                nxt, delay = time.monotonic(), 0
+            stop.wait(delay)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        fetcher.close()
+        writer.meta(time.time_ns(), "stop")
+        writer.close()
+    return code
+
+
+# ── analysis ───────────────────────────────────────────────────────────────────────────────────────────────────────
+class Track:
+    """Settlements of one (venue, coin) from labelled observations (see module doc)."""
+
+    def __init__(self):
+        self.label: Optional[int] = None
+        self.last_t = 0
+        self.last_rate = 0.0
+        self.last_int = DEFAULT_INTERVAL_H
+        self.settles: list = []                             # (T_ms, rate, interval_h)
+        self.missed = 0
+
+    def observe(self, t_ms: int, rate: float, next_ms: int, int_h: float) -> None:
+        if self.label is not None and next_ms > self.label:
+            T = self.label
+            if T - SETTLE_FRESH_MS <= self.last_t <= T + ROLL_GRACE_MS:
+                self.settles.append((T, self.last_rate, self.last_int))
+            else:
+                self.missed += 1
+            self.missed += max(0, round((next_ms - T) / (self.last_int * H_MS)) - 1)
+        self.label, self.last_t, self.last_rate, self.last_int = next_ms, t_ms, rate, int_h
+
+
+def _accrual(settles: list, lo: int, hi: int) -> tuple:
+    """(funding per hour, settlements) for settlements lo <= T < hi."""
+    xs = [(r, h) for T, r, h in settles if lo <= T < hi]
+    hours = sum(h for _, h in xs)
+    return (sum(r for r, _ in xs) / hours if hours else None), len(xs)
+
+
+def _q(xs: list, p: float) -> Optional[float]:
+    if not xs:
+        return None
+    s = sorted(xs)
+    return s[min(len(s) - 1, int(p * len(s)))]
+
+
+def round_files(root: str, last_hours: Optional[float] = None) -> list:
+    files = ss.round_files(root, None)
+    if last_hours and files:
+        since = md._file_hour_end_ns(os.path.basename(files[-1])) - int(last_hours * 3600e9)
+        files = [f for f in files if md._file_hour_end_ns(os.path.basename(f)) > since]
+    return files
+
+
+def analyse(files: list, since_ns: Optional[int] = None, min_turnover: float = 5e6, fee_rt_bps: float = 22.0,
+            max_dev_bps: float = 500.0, basis_every: int = 10, progress=None) -> dict:
+    tracks: dict = defaultdict(Track)                       # (venue, base) -> Track
+    turn: dict = {}                                         # (venue, base) -> last 24 h turnover
+    basis: dict = defaultdict(list)                         # (base, a, b) -> [(basis_bps, cost_short_a, cost_short_b)]
+    vst: dict = defaultdict(lambda: {"ok": 0, "err": 0, "coins": 0})
+    first = last = None
+    n = 0
+    for path in files:
+        for ns, payload in md.read_file(path):
+            if payload.startswith("#") or (since_ns is not None and ns < since_ns):
+                continue
+            try:
+                rnd = json.loads(payload)
+            except ValueError:
+                continue
+            t_ns = int(rnd.get("t", ns))                    # == ns: the writer stamps each line with its round time
+            first = t_ns if first is None else min(first, t_ns)
+            last = t_ns if last is None else max(last, t_ns)
+            t_ms = t_ns // 1_000_000
+            n += 1
+            quotes = {}
+            for v, s in (rnd.get("v") or {}).items():
+                if "q" not in s:
+                    vst[v]["err"] += 1
+                    continue
+                vst[v]["ok"] += 1
+                vst[v]["coins"] = len(s["q"])
+                for b, r in s["q"].items():
+                    tracks[(v, b)].observe(t_ms, r[R_RATE], r[R_NEXT], r[R_INT])
+                    if r[R_TURN] is not None:
+                        turn[(v, b)] = r[R_TURN]
+                    quotes.setdefault(b, {})[v] = r
+            if n % basis_every == 1 or basis_every == 1:
+                for b, vs in quotes.items():
+                    for a, c in combinations(sorted(vs), 2):
+                        ra, rc = vs[a], vs[c]
+                        if ra[R_MARK] and rc[R_MARK]:
+                            cost_a = (rc[R_ASK] / ra[R_BID] - 1) * 1e4 if ra[R_BID] and rc[R_ASK] else None
+                            cost_c = (ra[R_ASK] / rc[R_BID] - 1) * 1e4 if rc[R_BID] and ra[R_ASK] else None
+                            basis[(b, a, c)].append(((ra[R_MARK] / rc[R_MARK] - 1) * 1e4, cost_a, cost_c))
+            if progress and n % 2000 == 0:
+                progress(f"… {n:,} rounds, until {md.utc(t_ns)}")
+    res = {"first_ns": first, "last_ns": last, "rounds": n, "venues": {}, "pairs": [], "ranked": [],
+           "params": dict(min_turnover=min_turnover, fee_rt_bps=fee_rt_bps, max_dev_bps=max_dev_bps)}
+    for (v, b), tr in tracks.items():
+        st = vst[v]
+        st["settles"] = st.get("settles", 0) + len(tr.settles)
+        st["missed"] = st.get("missed", 0) + tr.missed
+        st.setdefault("intervals", Counter())[tr.last_int] += 1
+    res["venues"] = {v: dict(s, settles=s.get("settles", 0), missed=s.get("missed", 0),
+                             intervals=dict(s.get("intervals", {}))) for v, s in vst.items()}
+    if first is None:
+        return res
+    lo_ms, hi_ms = first // 1_000_000, last // 1_000_000
+    mid = (lo_ms + hi_ms) // 2
+    by_base = defaultdict(list)
+    for (v, b) in tracks:
+        by_base[b].append(v)
+    for b, vs in sorted(by_base.items()):
+        for a, c in combinations(sorted(vs), 2):
+            res["pairs"].append(_pair(b, a, c, tracks[(a, b)], tracks[(c, b)], turn, basis.get((b, a, c), []),
+                                      lo_ms, mid, hi_ms + 1, min_turnover, fee_rt_bps, max_dev_bps))
+    res["ranked"] = sorted((p for p in res["pairs"] if p["status"] == "ok"), key=lambda p: -p["oos_bps_day"])
+    return res
+
+
+def _pair(b, a, c, ta: Track, tc: Track, turn: dict, bs: list, lo: int, mid: int, hi: int, min_turnover: float,
+          fee: float, max_dev: float) -> dict:
+    p = {"base": b, "a": a, "b": c, "status": "ok", "short": None, "long": None, "h1_bps_day": None,
+         "oos_bps_day": None, "oos_pct_yr": None, "breakeven_days": None, "consistent": None, "basis_p10": None,
+         "basis_p50": None, "basis_p90": None, "entry_bps_p50": None,
+         "turnover_min": min(turn.get((a, b)) or 0.0, turn.get((c, b)) or 0.0)}
+    marks = [x[0] for x in bs]
+    if marks:
+        p.update(basis_p10=_q(marks, 0.10), basis_p50=_q(marks, 0.50), basis_p90=_q(marks, 0.90))
+    (fa1, na1), (fc1, nc1) = _accrual(ta.settles, lo, mid), _accrual(tc.settles, lo, mid)
+    (fa2, na2), (fc2, nc2) = _accrual(ta.settles, mid, hi), _accrual(tc.settles, mid, hi)
+    if marks and abs(statistics.median(marks)) > max_dev:
+        p["status"] = "identity"
+    elif p["turnover_min"] < min_turnover:
+        p["status"] = "liquidity"
+    elif min(na1, nc1, na2, nc2) < 2:
+        p["status"] = "data"
+    if min(na1, nc1, na2, nc2) < 1:
+        return p
+    sp1, sp2 = 24e4 * (fa1 - fc1), 24e4 * (fa2 - fc2)       # bps/day for short a / long c
+    sign = 1 if sp1 >= 0 else -1
+    oos = sign * sp2
+    p.update(short=a if sign > 0 else c, long=c if sign > 0 else a, h1_bps_day=sign * sp1, oos_bps_day=oos,
+             oos_pct_yr=oos * 365 / 100, breakeven_days=fee / oos if oos > 0 else None)
+    costs = [x[1] if sign > 0 else x[2] for x in bs]
+    costs = [x for x in costs if x is not None]
+    p["entry_bps_p50"] = _q(costs, 0.50)
+    days, good = 0, 0
+    for d in range(lo // DAY_MS, hi // DAY_MS + 1):
+        (da, n1), (dc, n2) = _accrual(ta.settles, d * DAY_MS, (d + 1) * DAY_MS), _accrual(tc.settles, d * DAY_MS,
+                                                                                          (d + 1) * DAY_MS)
+        if n1 and n2:
+            days += 1
+            good += sign * (da - dc) > 0
+    p["consistent"] = good / days if days else None
+    return p
+
+
+def _n(x, fmt="{:.1f}") -> str:
+    return "–" if x is None else fmt.format(x)
+
+
+def report(a: dict, top: int = 30) -> str:
+    P = a["params"]
+    if a["first_ns"] is None:
+        return "# Funding multi-venue — scanner REST\n\nBelum ada round: tidak ada data di direktori ini.\n"
+    hours = (a["last_ns"] - a["first_ns"]) / 3.6e12
+    out = ["# Funding multi-venue — scanner REST (path 1)", "",
+           f"{md.utc(a['first_ns'])} → {md.utc(a['last_ns'])} ({hours:.1f} jam, {a['rounds']:,} round). Fee buka + tutup "
+           f"kedua leg: **{P['fee_rt_bps']:g} bps** (asumsi taker dasar). Likuiditas minimal: turnover 24 jam "
+           f"${P['min_turnover'] / 1e6:g} juta di KEDUA venue.", "", "## 1. Data", "",
+           "| Venue | Round ok | Round gagal | Koin (round terakhir) | Settlement terdeteksi | Terlewat | Interval (jam: koin) |",
+           "|---|---|---|---|---|---|---|"]
+    for v, s in sorted(a["venues"].items()):
+        iv = ", ".join(f"{h:g}: {k}" for h, k in sorted(s["intervals"].items()))
+        out.append(f"| {v} | {s['ok']:,} | {s['err']:,} | {s['coins']:,} | {s['settles']:,} | {s['missed']:,} | {iv or '–'} |")
+    out += ["", "Terlewat = settlement yang observasi terakhirnya basi atau labelnya macet; tidak ditebak.", "",
+            f"## 2. Peringkat pasangan (out-of-sample, {min(top, len(a['ranked']))} teratas dari {len(a['ranked'])})", "",
+            "Sisi posisi dipilih dari **paruh pertama** jendela (short venue yang funding-nya lebih tinggi, long yang "
+            "lain) dan dinilai hanya di **paruh kedua**. bps/hari dari notional satu leg, sebelum fee.", "",
+            "| Koin | Pasangan | Short / long | Paruh 1 (bps/hari) | Paruh 2 (bps/hari) | Paruh 2 (%/tahun) | Hari balik fee "
+            "| Hari searah | Basis mark p10 / p50 / p90 (bps) | Biaya masuk p50 (bps) | Turnover min ($ juta) |",
+            "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for p in a["ranked"][:top]:
+        out.append(f"| {p['base']} | {p['a']}/{p['b']} | {p['short']} / {p['long']} | {_n(p['h1_bps_day'], '{:.2f}')} | "
+                   f"{_n(p['oos_bps_day'], '{:.2f}')} | {_n(p['oos_pct_yr'])} % | {_n(p['breakeven_days'])} | "
+                   f"{_n(p['consistent'] and 100 * p['consistent'], '{:.0f}')} % | {_n(p['basis_p10'])} / "
+                   f"{_n(p['basis_p50'])} / {_n(p['basis_p90'])} | {_n(p['entry_bps_p50'])} | "
+                   f"{p['turnover_min'] / 1e6:,.1f} |")
+    if not a["ranked"]:
+        out.append("| (tidak ada pasangan yang lolos filter) | | | | | | | | | | |")
+    rk = a["ranked"]
+    pos = [p for p in rk if p["oos_bps_day"] > 0]
+    week = [p for p in pos if p["breakeven_days"] is not None and p["breakeven_days"] <= 7]
+    steady = [p for p in week if (p["consistent"] or 0) >= 0.7]
+    out += ["", f"Dari {len(rk)} pasangan yang dinilai: {len(pos)} positif di paruh 2, {len(week)} menutup fee dalam ≤ 7 "
+            f"hari, {len(steady)} di antaranya searah pada ≥ 70 % hari.", "",
+            "**Hari searah** = hari (UTC) ketika selisih funding mengikuti sisi yang dipilih. **Biaya masuk** = jual di bid "
+            "venue short, beli di ask venue long (selisih harga + spread, sekali; keluar kira-kira sama). **Basis** = "
+            "mark venue pertama / venue kedua − 1. Hanya funding yang sudah settle yang dihitung.", "",
+            "## 3. Dikecualikan", ""]
+    why = Counter(p["status"] for p in a["pairs"] if p["status"] != "ok")
+    names = {"liquidity": "likuiditas (turnover di bawah batas)", "identity": "identitas (harga mark tidak sebanding: "
+             "kemungkinan token berbeda di balik ticker sama)", "data": "data kurang (< 2 settlement per venue per paruh)"}
+    for k in ("liquidity", "identity", "data"):
+        out.append(f"- {names[k]}: {why.get(k, 0):,} pasangan")
+    out += ["", "**Batas:** funding hanya; risiko basis saat buka/tutup, likuidasi leg yang merugi, dan transfer modal "
+            "antar venue belum dihitung. Satu jendela pasar; paruh 2 yang positif belum menjamin bulan berikutnya.", ""]
+    return "\n".join(out)
+
+
+# ── probe ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+def probe(venues: list, fetcher, log: Callable[[str], None] = print) -> int:
+    bad = 0
+    for v in venues:
+        s = snapshot(fetcher, v)
+        if "err" in s:
+            bad += 1
+            log(f"FAIL {v.name:8s} {s['err']}")
+            continue
+        q = s["q"]
+        ivs = Counter(r[R_INT] for r in q.values())
+        sample = "; ".join(f"{b} rate {q[b][R_RATE] * 1e4:+.2f} bps / {q[b][R_INT]:g} h, next {md.utc(q[b][R_NEXT] * 10**6)}, "
+                           f"mark {q[b][R_MARK]}, bid {q[b][R_BID]} ask {q[b][R_ASK]}, turnover {q[b][R_TURN]}"
+                           for b in ("BTC", "ETH") if b in q)
+        log(f"OK   {v.name:8s} {len(q):4d} perps in {(s['t1'] - s['t0']) / 1e6:5.0f} ms | intervals "
+            f"{dict(sorted(ivs.items()))} | {sample}")
+    fetcher.close()
+    return 1 if bad else 0
+
+
+def main(argv: Optional[list] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", default="fscan", help="output directory for recording (default ./fscan)")
+    ap.add_argument("--probe", action="store_true", help="fetch every venue once and show what parsed")
+    ap.add_argument("--report", metavar="DIR", help="analyse a recording directory instead of recording")
+    ap.add_argument("--last-hours", type=float, default=None, help="with --report: only the last N hours of data")
+    ap.add_argument("--venues", default=",".join(v.name for v in default_venues()))
+    ap.add_argument("--interval", type=float, default=60.0, help="seconds between snapshots (default 60, minimum 15)")
+    ap.add_argument("--hours", type=float, default=None, help="stop recording after N hours")
+    ap.add_argument("--min-free-gb", type=float, default=5.0)
+    ap.add_argument("--min-turnover", type=float, default=5e6, help="with --report: 24 h turnover in USD on both venues")
+    ap.add_argument("--fee-rt-bps", type=float, default=22.0, help="with --report: open + close fee, both legs")
+    ap.add_argument("--top", type=int, default=30)
+    a = ap.parse_args(argv)
+    if a.report:
+        if a.last_hours is not None and a.last_hours <= 0:
+            ap.error("--last-hours must be > 0")
+        res = analyse(round_files(a.report, a.last_hours), min_turnover=a.min_turnover, fee_rt_bps=a.fee_rt_bps,
+                      progress=lambda m: print(m, file=sys.stderr, flush=True))
+        print(report(res, a.top))
+        return 0
+    known = {v.name: v for v in default_venues()}
+    names = [x.strip() for x in a.venues.split(",") if x.strip()]
+    if len(names) < 2 or any(x not in known for x in names):
+        ap.error(f"--venues: at least two of {','.join(known)}")
+    if a.interval < 15:
+        ap.error("--interval must be >= 15 s (venue rate limits; funding moves over hours)")
+    if a.hours is not None and a.hours <= 0:
+        ap.error("--hours must be > 0")
+    venues = [known[x] for x in names]
+    fetcher = ss.Fetcher(ssl.create_default_context(), 20.0)
+    if a.probe:
+        return probe(venues, fetcher)
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    print(f"scanning {', '.join(names)} every {a.interval:g} s into {os.path.abspath(a.out)}", flush=True)
+    return scan(venues, a.out, stop, fetcher, interval=a.interval, hours=a.hours, min_free_gb=a.min_free_gb,
+                log=lambda m: print(m, flush=True))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

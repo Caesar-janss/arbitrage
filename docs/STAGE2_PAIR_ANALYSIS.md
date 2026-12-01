@@ -113,3 +113,13 @@ sebelum pesaing, kegagalan order, dan inventori searah; VM ≈ $2,6/hari). Fee l
 Daftar 10 episode terbesar (level fee utama, feed normal, L referensi) dengan waktu buka, durasi, net saat buka dan net
 maksimum, ukuran dan $ pada L. Dibuat untuk memeriksa apakah angka $/hari per koin (mis. ETH $461) bertumpu pada
 beberapa kejadian besar; ditambah kalimat porsi episode terbesar tunggal.
+
+## 3e. Perp, 168,9 jam (2026-11-23 11:05Z → 11-30 11:59Z) dan batas metode (B-14)
+
+- Feed Binance perp: kelebihan lag p99 4 ms. Bitget: p50 15 ms, p99 252 ms (maks 60 s). Putus: bitget-0 16×.
+- Satu kali silang, fee 22, L = 10 ms: $9.337/hari semua, $5.608 feed normal; ETH $4.285/hari (feed normal).
+- **§2c membuktikan angka itu hitungan berlebih (B-14):** sepuluh episode ETH terbesar semuanya dalam 35 detik
+  (23 Nov 13:55:54–13:56:29Z), dan dua di antaranya dibuka pada detik yang sama dengan ukuran ($112.467) dan net (37,0 bps)
+  identik: likuiditas Bitget yang sama dihitung pada episode berurutan. Simulasi posisi (`perp_study`, satu posisi per koin,
+  ≤ $1.000) memberi ETH $6,17 untuk minggu yang sama. Angka "$/hari sekali per episode" di alat ini adalah ukuran
+  peluang kasar, **bukan** perkiraan pendapatan; untuk keputusan dipakai simulasi.
