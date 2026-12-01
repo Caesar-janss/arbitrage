@@ -177,3 +177,14 @@ sah terisi). Mutation putaran 1: 22/23; selamat = aturan sentuh sisi ask → tes
 asli: **perbandingan harga eksak** membuat trade yang SAMA dengan kutipan kita (100,12002 vs 100,12001999999998) terbaca
 MENEMBUS → pengisian palsu di data nyata. Diperbaiki dengan toleransi relatif 1e-9 untuk tembus/sentuh/post-only (7/7 mutan
 aturan isi tertangkap, termasuk "tanpa toleransi"). Mutan "jeda sisi ask diabaikan" selamat → tes jeda sisi ask → 2/2.
+
+## Jalur 3 — `tools/idr_scanner.py` (basis main setelah PR #22)
+
+Tes ditulis dulu (merah: modul belum ada). Sebelum implementasi, dua ekspektasi tes builder diubah: parser Binance yang
+gagal harus mengembalikan kosong (bukan hanya jangkar USDT, yang membuat round gagal tercatat sukses), dan harga uji
+900.000 IDR vs 61 USDT berarti premi ±10 % yang memang tersaring sebagai "token berbeda" (diganti 980.000, ±2,6 %).
+Implementasi: 15/15 hijau putaran pertama; tes batas ditambah (episode tepat 2 round, koin hilang satu round, filter
+volume, string "0" dari API). Mutation 17/20: selamat = koin hilang tidak memutus episode (jumlah episode kebetulan sama
+→ tes durasi), urutan peringkat (hanya satu koin di peringkat → tiga koin), ticker non-IDR (tes mencari nama yang salah →
+daftar koin persis). Setelah itu 20/20. `funding_scanner.scan` mendapat parameter `kind` (label header file), dipakai
+ulang oleh scanner ini. Suite penuh hijau.
