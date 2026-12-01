@@ -167,3 +167,13 @@ Mutation (`python3 -B`, cache dibersihkan tiap mutan): 30/31 pada putaran pertam
 menunjuk filter waktu ganda (sebelum dan sesudah parse JSON; stempel baris = stempel round): filter sesudah parse dihapus,
 mutan pada filter yang tersisa tertangkap → 31/31. OKX ditambahkan setelah Jansen menyebut akun OKX: 2 tes merah dulu,
 lalu 5/5 mutan parser OKX tertangkap. Suite penuh hijau.
+
+## Jalur 2 — `tools/maker_study.py` (basis `e30e449`, main setelah PR #21)
+
+Tes ditulis dulu (merah: modul belum ada). Implementasi: 19/19 hijau pada putaran pertama → mutation menentukan. Tes
+ditambah untuk aturan waktu yang belum terkunci (jeda sisi dihitung dari saat pesan trade DITERIMA, hedge berangkat dari
+saat itu, post-only sisi ask); satu ekspektasi tes builder salah hitung (ask m = 15 = 100,170 > bid Bitget 100,15: memang
+sah terisi). Mutation putaran 1: 22/23; selamat = aturan sentuh sisi ask → tes cerminan sisi ask. Tes itu gagal pada kode
+asli: **perbandingan harga eksak** membuat trade yang SAMA dengan kutipan kita (100,12002 vs 100,12001999999998) terbaca
+MENEMBUS → pengisian palsu di data nyata. Diperbaiki dengan toleransi relatif 1e-9 untuk tembus/sentuh/post-only (7/7 mutan
+aturan isi tertangkap, termasuk "tanpa toleransi"). Mutan "jeda sisi ask diabaikan" selamat → tes jeda sisi ask → 2/2.

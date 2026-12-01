@@ -179,9 +179,10 @@ def parse_bybit(js, meta=None) -> dict:
 
 def parse_okx(js, meta=None) -> dict:
     """[/api/v5/public/funding-rate?instId=ANY, /api/v5/market/tickers?instType=SWAP, /api/v5/public/mark-price?instType=SWAP].
-    UNVERIFIED (the OKX doc page was too large to read): `instId=ANY` returning every perpetual, `fundingTime` = settlement
-    of the current period (the label), interval = nextFundingTime - fundingTime, `volCcy24h` in base currency for
-    derivatives (turnover = volCcy24h x last). `--probe` on the VM decides."""
+    The OKX doc page was too large to read; VERIFIED by `--probe` on md-tokyo 2026-12-01 (543 perps, BTC/ETH rate, next
+    settlement, mark, bid/ask and turnover consistent with the other venues): `instId=ANY` returns every perpetual,
+    `fundingTime` = settlement of the current period (the label), interval = nextFundingTime - fundingTime, `volCcy24h` in
+    base currency for derivatives (turnover = volCcy24h x last)."""
     fund, tick, mark = _js(js, 3)
     tk = {r.get("instId"): r for r in _items(tick, "data") if isinstance(r, dict)}
     mk = {r.get("instId"): r.get("markPx") for r in _items(mark, "data") if isinstance(r, dict)}
