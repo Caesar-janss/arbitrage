@@ -128,4 +128,9 @@ ditutup seperti spot, dan sisa jalur adalah funding/carry (rendah, stabil, berga
 - 2026-12-01: scanner funding terpasang setelah `--probe` OK di keempat venue (OKX terverifikasi oleh probe). Alat jalur 2
   `tools/maker_study.py` (`docs/STAGE2_MAKER_STUDY.md`). Temuan terbuka B-15: `perp_study` hanya membaca trade pertama
   per push Bitget; `maker_study` §1 mengukurnya.
+- 2026-12-01: alat jalur 3 `tools/idr_scanner.py` (Indodax vs Binance spot; `docs/STAGE2_IDR_SCANNER.md`). Pintu tidak
+  punya API trading untuk akun biasa; Jansen belum punya akun lokal (tidak dibutuhkan untuk pengukuran).
+- 2026-12-02: **jalur 2 ditutup** (`maker_study` 168 jam: semua 15 konfigurasi margin × latensi rugi; edge saat isi
+  positif tetapi ±5 bps hilang ke adverse selection sebelum hedge; `docs/STAGE2_MAKER_STUDY.md` §6). B-15 terkonfirmasi
+  (34 % pesan trade Bitget berisi > 1 trade) dan memperkuat penutupan perp spatial. Jalur aktif: 1 (funding) dan 3 (IDR).
 - Kriteria berhenti: tanpa net positif pada **hari biasa** di atas biaya infrastruktur dalam ±4 minggu, proyek dihentikan.
