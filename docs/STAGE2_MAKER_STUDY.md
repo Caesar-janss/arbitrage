@@ -55,3 +55,31 @@ Pada L ≥ 25 ms: $ total per hari di atas biaya infrastruktur dengan edge rata-
 
 `tools/tests/test_maker_study.py` (25 tes, rekaman sintetis dalam format recorder). Mutation 22/23 → 23/23 setelah tes sisi
 ask, lalu 7/7 aturan isi setelah toleransi harga dan 2/2 jeda sisi ask (`docs/review/stage2/REGRESSION_LOG.md`).
+
+## 6. Hasil 167,3 jam (2026-11-24 09:00Z → 12-01 08:18Z) dan keputusan
+
+| m (bps) | Isi/hari (L = 10 / 25 / 50) | Edge vs mid saat isi (bps) | Net per isi (bps) | $/hari (L = 10 / 25 / 50) |
+|---|---|---|---|---|
+| 5 | 2.229 / 2.288 / 2.407 | 4,5 / 4,0 / 3,6 | −6,5 / −7,3 / −7,7 | −720 / −833 / −933 |
+| 10 | 589 / 615 / 658 | 8,0 / 7,0 / 6,3 | −4,1 / −5,8 / −6,7 | −122 / −178 / −221 |
+| 15 | 180 / 202 / 230 | 9,7 / 8,7 / 7,7 | −4,3 / −5,7 / −6,8 | −38 / −58 / −78 |
+| 20 | 80 / 93 / 115 | 10,6 / 9,3 / 8,4 | −5,6 / −7,0 / −7,5 | −22 / −32 / −43 |
+| 30 | 23 / 29 / 35 | 14,3 / 10,6 / 9,5 | −5,6 / −9,6 / −8,8 | −6 / −14 / −15 |
+
+- **Semua 15 konfigurasi rugi**, termasuk L = 10 ms yang optimistis. Edge saat isi positif (kita memang membeli di bawah
+  harga wajar Binance), tetapi setelah fee 7 bps net-nya negatif: m = 10, L = 10: 8,0 − 7 = +1,0 yang diharapkan, hasil
+  −4,1, jadi ±5 bps hilang antara isi dan hedge. Isi kita dipicu taker agresif di Bitget, dan Binance terus bergerak ke
+  arah yang sama sebelum hedge tiba (adverse selection klasik).
+- Hari kejadian memperburuk: 28 Nov 109 isi, −$31,82 (m = 30, L = 10); OP dan WIF terbesar ruginya.
+- Hedge lebih besar dari top Binance pada 26–37 % isi: slippage nyata lebih buruk dari tabel.
+- Aturan isi konservatif (hanya tembus) memilih isi beracun. Alternatifnya, kutipan di harga terbaik Bitget, hanya
+  mendapat spread Bitget (±1 bp di koin besar), jauh di bawah fee 7 bps: tidak menolong pada tier dasar. Dengan fee maker
+  0 dan taker 4,5 (VIP), m = 10 / L = 10 baru membaik ±2,5 bps, masih negatif.
+
+**Keputusan (rekomendasi builder 2026-12-02; Jansen dapat membatalkan):** gagal kriteria pada semua konfigurasi →
+**jalur 2 ditutup.** Maker lintas exchange hanya masuk akal dengan fee maker nol/rebate dan latensi rendah, yaitu program
+market maker yang tidak tersedia untuk akun ini.
+
+**B-15 terkonfirmasi:** 3.286.484 dari 9.582.323 pesan trade Bitget (34 %) berisi lebih dari satu trade; total 17,5 juta
+trade, sehingga `perp_study` hanya membaca ±55 %. Bukti pesaing G-3 terhitung terlalu RENDAH; pesaing sebenarnya lebih kuat,
+jadi keputusan perp spatial (ditutup) justru diperkuat. `perp_study` tidak diperbaiki karena jalurnya sudah ditutup.
