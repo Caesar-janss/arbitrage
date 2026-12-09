@@ -62,7 +62,8 @@ Prioritas: **T** = menentukan go/no-go, **S** = perlu sebelum uang sungguhan, **
 | # | Celah | Kenapa penting | Cara cek | Siapa | Prio |
 |---|---|---|---|---|---|
 | G-18 | Legalitas dan akses Binance/Bitget (dan API dari server Tokyo) untuk penduduk Indonesia; pajak kripto | Bisa membatalkan venue atau menambah biaya per transaksi | Riset sumber resmi (OJK, ketentuan exchange); bukan nasihat hukum | Jansen (builder bisa riset awal) | S |
-| G-19 | Keamanan API: sub-account, key trade-only, withdraw OFF, whitelist IP; IP eksternal VM **terkonfirmasi Ephemeral (35.243.90.225, 2026-11-19)**, reservasi IP statis belum dilakukan | Whitelist rusak setelah VM berhenti/menyala; key tanpa whitelist berisiko | Console GCP: cek tipe IP, reservasi IP statis (biaya kecil) sebelum membuat key | Jansen | S |
+| G-19 | Keamanan API: sub-account, key trade-only, withdraw OFF, whitelist IP; IP eksternal VM **terkonfirmasi Ephemeral (35.243.90.225, 2026-11-19; berganti 34.180.88.255 setelah VM dihentikan
+untuk ganti tipe 2026-12-09 — bukti bahwa whitelist pada IP ephemeral pasti rusak)**, reservasi IP statis belum dilakukan | Whitelist rusak setelah VM berhenti/menyala; key tanpa whitelist berisiko | Console GCP: cek tipe IP, reservasi IP statis (biaya kecil) sebelum membuat key | Jansen | S |
 | G-20 | **Tier fee akun** (spot, futures, maker/taker, diskon BNB/BGB) | Variabel terbesar di semua tabel. Dasar terverifikasi 2026-11-18: Binance USDⓈ-M maker 0,02 % / taker 0,05 % (BNB −10 %); Bitget futures maker 0,02 % / taker 0,06 %; Bitget spot 0,1 % (BGB 0,08 %) | Screenshot halaman fee akun | Jansen | T |
 | G-21 | Anggaran: credit GCP ≈ US$300 sampai 10 Feb 2027; md-tokyo ≈ US$75–80 + disk ≈ US$10–12 + reuztiz ≈ US$40 per bulan | Credit habis kira-kira akhir Januari; pengingat billing mingguan belum dibuat ulang | Keputusan: pengingat ulang; batas waktu Tahap 2 | Jansen | R |
 
@@ -134,3 +135,12 @@ ditutup seperti spot, dan sisa jalur adalah funding/carry (rendah, stabil, berga
   positif tetapi ±5 bps hilang ke adverse selection sebelum hedge; `docs/STAGE2_MAKER_STUDY.md` §6). B-15 terkonfirmasi
   (34 % pesan trade Bitget berisi > 1 trade) dan memperkuat penutupan perp spatial. Jalur aktif: 1 (funding) dan 3 (IDR).
 - Kriteria berhenti: tanpa net positif pada **hari biasa** di atas biaya infrastruktur dalam ±4 minggu, proyek dihentikan.
+- 2026-12-07: laporan funding 150,6 jam (`docs/STAGE2_FUNDING_SCANNER.md` §8) dan IDR 128,2 jam
+  (`docs/STAGE2_IDR_SCANNER.md` §7). Funding: 70 pasangan lolos kriteria kasar, tetapi paruh 2 ±3 hari dan diurutkan
+  menurut paruh 2. IDR: semua p50 negatif; positif besar serentak di banyak koin → dugaan kutipan basi.
+- 2026-12-09: md-tokyo diturunkan ke **e2-small** (2 GB, 1 core berbagi) karena recorder perp sudah berhenti dan hanya
+  dua scanner REST yang berjalan; kedua service aktif kembali, IP eksternal berganti ke 34.180.88.255 (G-19).
+- 2026-12-09: B-16 (periode funding dari jarak label; bps/hari pasangan Binance bisa 2× di laporan lama), B-17 (teks
+  biaya masuk). Uji ke depan funding dengan aturan dikunci, titik potong 2026-12-07T15:00Z
+  (`docs/STAGE2_FUNDING_SCANNER.md` §9); uji artefak IDR (`docs/STAGE2_IDR_SCANNER.md` §8). Keputusan jalur 1 dan 3
+  ±14–21 Des; bila funding lolos → VM kecil baru dengan IP statis sebelum API key; bila tidak → md-tokyo dihapus.

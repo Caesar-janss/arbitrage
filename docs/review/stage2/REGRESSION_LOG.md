@@ -188,3 +188,25 @@ volume, string "0" dari API). Mutation 17/20: selamat = koin hilang tidak memutu
 → tes durasi), urutan peringkat (hanya satu koin di peringkat → tiga koin), ticker non-IDR (tes mencari nama yang salah →
 daftar koin persis). Setelah itu 20/20. `funding_scanner.scan` mendapat parameter `kind` (label header file), dipakai
 ulang oleh scanner ini. Suite penuh hijau.
+
+## Jalur 1 + 3 lanjutan — B-16, uji ke depan, uji artefak IDR (basis main `20b3048`, setelah PR #23)
+
+Tes ditulis dulu dan dicatat merah: funding 19 tes baru gagal (B-16: 5 `IntervalTest` + 1 analisis; sampel berbatas 2;
+teks basis 1; uji ke depan 10 karena modul belum ada), 37 tes lama tetap hijau; IDR 4 tes merah (3 uji artefak + parser
+`server_time`). Implementasi lalu hijau. Sebelum mutation, dua tes IDR diperketat: tepat 5 koin positif (batas `≥` vs
+`>`), dan gerak Binance setelah koin hilang satu round tidak dihitung. Satu ekspektasi tes builder salah (harga Binance
+dibiarkan turun di round 4 sehingga round itu ikut positif) dan diperbaiki di fixture, bukan di kode.
+
+Mutation (`python3 -B`, `PYTHONDONTWRITEBYTECODE=1`, cache dibersihkan tiap mutan): **26/28** pada putaran pertama.
+Selamat:
+
+1. **Seleksi uji ke depan membaca data sesudah titik potong (hindsight).** Funding sudah terlindung dua kali (jendela
+   akrual seleksi dibatasi ke sebelum titik potong), tetapi turnover dan basis tidak: tes hanya memakai koin yang bocor
+   lewat funding. Ditambah koin V (turnover tipis sebelum potong, tebal sesudahnya → harus keluar) dan U (basis sempit
+   sebelum, lebar sesudah → harus masuk) → tertangkap.
+2. Pasangan yang masuk tetapi tidak pernah punya kutipan keluar (ask short / bid long kosong) → tes baru → tertangkap.
+
+Setelah itu **28/28** (22 funding: periode dari jarak label, batas 30 menit, taksiran celah, waktu terlewat, sampel
+berbatas, tiga filter seleksi, satu-per-koin, urutan, hindsight, harga masuk, jendela funding, isi settlement terlewat,
+gerak merugikan, baris harian, modal per leg, konflik CLI, tanpa kutipan keluar; 6 IDR: batas klaster, gerak lintas
+celah, arah umur kutipan, reset per round, parser `server_time`, maks koin). Suite penuh hijau (296 tes).
