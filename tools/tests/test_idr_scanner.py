@@ -233,6 +233,34 @@ class ArtifactTest(unittest.TestCase):
         self.assertIn("## 2b. Uji artefak", txt)
         self.assertIn("| beli Binance → jual Indodax | 6 | 5 (83 %)", txt)
 
+    def test_a_usdt_idr_jump_shows_as_the_cause_of_simultaneous_positives(self):
+        rs = []
+        for i in range(6):
+            u = idx_row(16_160.0, 16_180.0, fee=20.0) if i == 3 else USDT       # USDT/IDR mid -200 bps for one round
+            idx = {f"C{k}": idx_row(1_010_000.0, 1_010_500.0) for k in range(5)}
+            idx["USDT"] = u
+            rs.append((T0 + i * 10_000, idx, {f"C{k}": bn_row(61.0, 61.01) for k in range(5)}))
+        write(self.root, rs)
+        a = ix.analyse(ix.round_files(self.root))["artifact"]
+        self.assertEqual((a["B"]["pos"], a["B"]["clustered"]), (5, 5))
+        self.assertAlmostEqual(a["B"]["umv_pos_p50"], abs(16_170 / 16_500 - 1) * 1e4, places=6)
+        self.assertAlmostEqual(a["B"]["mv_pos_p50"], 0.0, places=9)           # Binance did not move
+        self.assertAlmostEqual(a["umv_all_p50"], 0.0, places=9)
+        self.assertIn("Gerak USDT/IDR p50 positif", ix.report(ix.analyse(ix.round_files(self.root))))
+
+    def test_no_usdt_move_across_a_round_without_the_usdt_book(self):
+        rs = []
+        for i in range(5):
+            u = None if i == 2 else (idx_row(16_160.0, 16_180.0, fee=20.0) if i == 3 else USDT)
+            idx = {"X": idx_row(1_010_000.0, 1_010_500.0)}
+            if u:
+                idx["USDT"] = u
+            rs.append((T0 + i * 10_000, idx, {"X": bn_row(61.0, 61.01)}))
+        write(self.root, rs)
+        b = ix.analyse(ix.round_files(self.root))["artifact"]["B"]
+        self.assertEqual(b["pos"], 1)
+        self.assertIsNone(b["umv_pos_p50"])                                    # previous USDT/IDR book is 2 rounds old
+
     def test_no_binance_move_across_a_round_the_coin_was_missing(self):
         rs = []
         for i in range(5):
