@@ -50,7 +50,8 @@ class ParserTest(unittest.TestCase):
                          "bad_idr": {"buy": "0", "sell": "5"}}}
         meta = {"BTC": {"taker": 30.0, "maker": 10.0, "status": 0}}
         q = ix.parse_indodax([j], meta)
-        self.assertEqual(q["BTC"], [999000000.0, 1001000000.0, 15000000000.0, 30.0, 0])
+        self.assertEqual(q["BTC"], [999000000.0, 1001000000.0, 15000000000.0, 30.0, 0, 1764547200.0])   # + server_time
+        self.assertIsNone(q["USDT"][5])
         self.assertEqual(q["USDT"][:3], [16490.0, 16510.0, 50000000000.0])
         self.assertIsNone(q["USDT"][3])                                        # fee unknown: the report uses the default
         self.assertEqual(sorted(q), ["BTC", "USDT"])                           # not doge_usdt, not the zero bid
@@ -71,8 +72,9 @@ class ParserTest(unittest.TestCase):
 
 
 # ── analysis on synthetic rounds ───────────────────────────────────────────────────────────────────────────────────
-def idx_row(bid, ask, vol=1e10, fee=30.0, status=0):
-    return [bid, ask, vol, fee, status]
+def idx_row(bid, ask, vol=1e10, fee=30.0, status=0, srv=None):
+    r = [bid, ask, vol, fee, status]
+    return r if srv is None else r + [srv]                                    # rows recorded before 2026-12-09 have 5
 
 
 def bn_row(bid, ask):
@@ -188,6 +190,67 @@ class AnalysisTest(unittest.TestCase):
         rs = [(T0 + i * 10_000, three(i), {"X": b, "Y": b, "Z": b}) for i in range(6)]
         a = self.run_(rs)
         self.assertEqual([r[:2] for r in a["ranked"]], [("Y", "A"), ("Z", "A")])
+
+
+class ArtifactTest(unittest.TestCase):
+    """Stale-quote check (first 128 h report): positive rounds came in direction B, many coins at once, up to 900 bps."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def build(self):
+        rs = []
+        for i in range(6):
+            t = T0 + i * 10_000
+            ts = t / 1000
+            drop = i == 2                                                       # Binance -100 bps, Indodax 30 s old
+            idx = {f"C{k}": idx_row(1_010_000.0, 1_010_500.0, srv=ts - (30 if drop else 1)) for k in range(5)}
+            idx["S1"] = idx_row(1_030_000.0 if i == 4 else 1_010_000.0, 1_030_500.0 if i == 4 else 1_010_500.0,
+                                srv=ts - 1)
+            idx["USDT"] = USDT
+            bnq = {f"C{k}": bn_row(60.39, 60.40) if drop else bn_row(61.0, 61.01) for k in range(5)}
+            bnq["S1"] = bn_row(61.0, 61.01)
+            rs.append((t, idx, bnq))
+        write(self.root, rs)
+        return ix.analyse(ix.round_files(self.root))
+
+    def test_simultaneous_positives_binance_move_and_quote_age(self):
+        a = self.build()["artifact"]
+        b = a["B"]
+        self.assertEqual((b["pos"], b["clustered"], b["k_max"]), (6, 5, 5))     # exactly 5 at once after the drop, 1 alone
+        self.assertAlmostEqual(b["mv_pos_p50"], abs(60.395 / 61.005 - 1) * 1e4, places=6)
+        self.assertAlmostEqual(b["age_pos_p50"], 30.0, places=6)
+        self.assertAlmostEqual(a["mv_all_p50"], 0.0, places=6)
+        self.assertAlmostEqual(a["age_all_p50"], 1.0, places=6)
+        self.assertEqual(a["A"]["pos"], 0)
+        self.assertEqual(a["cluster_k"], 5)
+
+    def test_report_section(self):
+        txt = ix.report(self.build())
+        self.assertIn("## 2b. Uji artefak", txt)
+        self.assertIn("| beli Binance → jual Indodax | 6 | 5 (83 %)", txt)
+
+    def test_no_binance_move_across_a_round_the_coin_was_missing(self):
+        rs = []
+        for i in range(5):
+            idx = {"USDT": USDT} if i == 2 else {"X": idx_row(1_030_000.0 if i == 3 else 1_010_000.0,
+                                                              1_030_500.0 if i == 3 else 1_010_500.0), "USDT": USDT}
+            rs.append((T0 + i * 10_000, idx, {"X": bn_row(60.39, 60.40) if i == 3 else bn_row(61.0, 61.01)}))
+        write(self.root, rs)
+        b = ix.analyse(ix.round_files(self.root))["artifact"]["B"]
+        self.assertEqual(b["pos"], 1)                                          # round 3, right after the gap
+        self.assertIsNone(b["mv_pos_p50"])                                     # its previous Binance mid is 2 rounds old
+
+    def test_old_rows_without_server_time(self):
+        write(self.root, rounds(5, lambda i: idx_row(980_000.0, 980_500.0), lambda i: bn_row(61.0, 61.01)))
+        a = ix.analyse(ix.round_files(self.root))["artifact"]
+        self.assertIsNone(a["age_all_p50"])
+        self.assertIsNone(a["A"]["age_pos_p50"])
+        self.assertGreater(a["A"]["pos"], 0)
+        self.assertEqual(a["A"]["clustered"], 0)                               # one coin: never 5 at once
 
 
 class ReportTest(unittest.TestCase):

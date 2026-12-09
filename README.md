@@ -16,7 +16,7 @@ Multi-Strategy Crypto Arbitrage Engine (Spatial + Funding Rate) — .NET 8 + Pos
 | 2 (keputusan 2026-12-01) | **Perp spatial taker-taker: no-go** (7 hari: konsentrasi 37 %, pesaing lebih cepat di koin penghasil). Jalur baru: funding multi-venue, maker + hedge, exchange lokal IDR (±4 minggu) | `docs/STAGE2_PERP_STUDY.md` Keputusan, `docs/GAP_REVIEW_2026-11-18.md` §6 |
 | 2 (jalur 3) | Exchange lokal IDR (Indodax) vs Binance spot: tiga leg taker lewat buku USDT/IDR lokal, episode, premi, status pasangan, `python3 tools/idr_scanner.py` | `docs/STAGE2_IDR_SCANNER.md` |
 | 2 (jalur 2) | Maker di Bitget + hedge taker di Binance, disimulasikan di rekaman perp, `python3 tools/maker_study.py`. **Ditutup 2026-12-02**: semua konfigurasi rugi (adverse selection ±5 bps per isi) | `docs/STAGE2_MAKER_STUDY.md` |
-| 2 (jalur 1) | Scanner funding semua perp USDT di Binance, Bitget, Bybit, OKX via REST tiap 60 s; laporan out-of-sample per koin × pasangan venue, `python3 tools/funding_scanner.py` | `docs/STAGE2_FUNDING_SCANNER.md` |
+| 2 (jalur 1) | Scanner funding semua perp USDT di Binance, Bitget, Bybit, OKX via REST tiap 60 s; laporan out-of-sample per koin × pasangan venue dan uji ke depan dengan aturan dikunci (`--forward-from`), `python3 tools/funding_scanner.py` | `docs/STAGE2_FUNDING_SCANNER.md` |
 | 2 (tinjauan) | Tinjauan celah menyeluruh: apa yang belum diukur/diverifikasi/dibangun, urutan dan usulan kriteria go | `docs/GAP_REVIEW_2026-11-18.md` |
 | 2 (paralel, dihentikan 2026-11-17) | Spread scanner 8 venue (Binance, Bitget, Bybit, OKX, MEXC, Gate, KuCoin, Kraken), snapshot tiap 5 s: pasangan venue & koin mana yang selisihnya lolos fee dan bertahan, `python3 tools/spread_scanner.py` | `docs/STAGE2_SCANNER.md` |
 

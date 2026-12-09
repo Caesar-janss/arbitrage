@@ -31,6 +31,7 @@ turnover below --min-turnover on either venue), different tokens behind one tick
 from __future__ import annotations
 
 import argparse
+import calendar
 import concurrent.futures as cf
 import json
 import os
@@ -58,6 +59,13 @@ DAY_MS = 24 * H_MS
 DEFAULT_INTERVAL_H = 8.0
 SETTLE_FRESH_MS = 10 * 60_000         # last old-label observation must be at most this long before T
 ROLL_GRACE_MS = 5 * 60_000            # ... and at most this long after T (a label stuck longer is not trusted)
+CONT_MS = 30 * 60_000                 # observations closer than this cannot hide a settlement (shortest interval: 1 h)
+SAMPLE_CAP = 1024
+BASIS_CAP = 512                       # basis samples kept per coin x venue pair (memory stays flat on long windows)
+# Forward test rule, fixed 2026-12-07 (chat) and 2026-12-09 (one pair per coin, data checks) BEFORE any evaluation data
+# was read. Changing it after seeing results turns the forward test into hindsight: add a new rule with a new name.
+FWD_RULE = dict(min_turnover=10e6, min_consistent=0.70, max_basis_width_bps=60.0, top=10, one_per_coin=True,
+                min_settles=2, max_dev_bps=500.0)
 R_RATE, R_NEXT, R_INT, R_MARK, R_INDEX, R_BID, R_ASK, R_TURN = range(8)
 _MULT = re.compile(r"^(1000000|100000|10000|1000|1M)([A-Z].*)$")
 
@@ -312,25 +320,64 @@ def scan(venues: list, out: str, stop: threading.Event, fetcher, interval: float
 
 
 # ── analysis ───────────────────────────────────────────────────────────────────────────────────────────────────────
+class Sample:
+    """Uniform subsample of a long stream: every stride-th item; the stride doubles when the cap is reached."""
+
+    def __init__(self, cap: int = SAMPLE_CAP):
+        self.xs, self.i, self.stride, self.cap = [], 0, 1, cap
+
+    def add(self, x) -> None:
+        if self.i % self.stride == 0:
+            self.xs.append(x)
+            if len(self.xs) > self.cap:
+                self.xs, self.stride = self.xs[::2], self.stride * 2
+        self.i += 1
+
+    def q(self, p: float):
+        return _q(self.xs, p)
+
+
 class Track:
-    """Settlements of one (venue, coin) from labelled observations (see module doc)."""
+    """Settlements of one (venue, coin) from labelled observations (see module doc).
+
+    B-16 (2026-12-09): a period's length comes from the spacing of the venue's labels whenever the switch was seen without
+    a data gap (then exactly one settlement happened), not from the interval the venue reports: Binance's reported
+    interval can disagree with its own schedule, which made every such settlement count as 'missed' and, the other way
+    round, spread a rate over the wrong number of hours. Missed settlements are counted only across data gaps, with the
+    last known spacing (else the reported interval) as the estimate, and their times are kept."""
 
     def __init__(self):
         self.label: Optional[int] = None
         self.last_t = 0
         self.last_rate = 0.0
-        self.last_int = DEFAULT_INTERVAL_H
-        self.settles: list = []                             # (T_ms, rate, interval_h)
+        self.last_int = DEFAULT_INTERVAL_H                  # interval the venue reported at the last observation
+        self.period_h: Optional[float] = None               # length of the current period from the label spacing
+        self.settles: list = []                             # (T_ms, rate, period_h)
         self.missed = 0
+        self.missed_at: list = []
+        self.int_mismatch = 0                               # settlements whose label spacing != reported interval
+
+    def _miss(self, T: int) -> None:
+        self.missed += 1
+        self.missed_at.append(T)
 
     def observe(self, t_ms: int, rate: float, next_ms: int, int_h: float) -> None:
         if self.label is not None and next_ms > self.label:
             T = self.label
+            period = self.period_h if self.period_h is not None else self.last_int
+            if self.period_h is not None and abs(self.period_h - self.last_int) > 1e-6:
+                self.int_mismatch += 1
             if T - SETTLE_FRESH_MS <= self.last_t <= T + ROLL_GRACE_MS:
-                self.settles.append((T, self.last_rate, self.last_int))
+                self.settles.append((T, self.last_rate, period))
             else:
-                self.missed += 1
-            self.missed += max(0, round((next_ms - T) / (self.last_int * H_MS)) - 1)
+                self._miss(T)
+            if t_ms - self.last_t <= CONT_MS:
+                self.period_h = (next_ms - T) / H_MS        # seen without a gap: one settlement, the next period's length
+            else:
+                step = max(int(period * H_MS), H_MS)        # a reported 0 h must not loop forever
+                for j in range(1, max(0, round((next_ms - T) / step) - 1) + 1):
+                    self._miss(T + j * step)
+                self.period_h = None
         self.label, self.last_t, self.last_rate, self.last_int = next_ms, t_ms, rate, int_h
 
 
@@ -356,17 +403,18 @@ def round_files(root: str, last_hours: Optional[float] = None) -> list:
     return files
 
 
-def analyse(files: list, since_ns: Optional[int] = None, min_turnover: float = 5e6, fee_rt_bps: float = 22.0,
-            max_dev_bps: float = 500.0, basis_every: int = 10, progress=None) -> dict:
+def _collect(files: list, since_ns: Optional[int] = None, until_ns: Optional[int] = None, basis_every: int = 10,
+             basis_cap: int = BASIS_CAP, progress=None) -> dict:
     tracks: dict = defaultdict(Track)                       # (venue, base) -> Track
     turn: dict = {}                                         # (venue, base) -> last 24 h turnover
-    basis: dict = defaultdict(list)                         # (base, a, b) -> [(basis_bps, cost_short_a, cost_short_b)]
+    basis: dict = {}                                        # (base, a, b) -> Sample of (basis_bps, cost_short_a, cost_short_b)
     vst: dict = defaultdict(lambda: {"ok": 0, "err": 0, "coins": 0})
     first = last = None
     n = 0
     for path in files:
         for ns, payload in md.read_file(path):
-            if payload.startswith("#") or (since_ns is not None and ns < since_ns):
+            if payload.startswith("#") or (since_ns is not None and ns < since_ns) or (until_ns is not None
+                                                                                      and ns >= until_ns):
                 continue
             try:
                 rnd = json.loads(payload)
@@ -396,17 +444,29 @@ def analyse(files: list, since_ns: Optional[int] = None, min_turnover: float = 5
                         if ra[R_MARK] and rc[R_MARK]:
                             cost_a = (rc[R_ASK] / ra[R_BID] - 1) * 1e4 if ra[R_BID] and rc[R_ASK] else None
                             cost_c = (ra[R_ASK] / rc[R_BID] - 1) * 1e4 if rc[R_BID] and ra[R_ASK] else None
-                            basis[(b, a, c)].append(((ra[R_MARK] / rc[R_MARK] - 1) * 1e4, cost_a, cost_c))
+                            smp = basis.get((b, a, c))
+                            if smp is None:
+                                smp = basis[(b, a, c)] = Sample(basis_cap)
+                            smp.add(((ra[R_MARK] / rc[R_MARK] - 1) * 1e4, cost_a, cost_c))
             if progress and n % 2000 == 0:
                 progress(f"… {n:,} rounds, until {md.utc(t_ns)}")
-    res = {"first_ns": first, "last_ns": last, "rounds": n, "venues": {}, "pairs": [], "ranked": [],
+    return {"tracks": tracks, "turn": turn, "basis": basis, "vst": vst, "first": first, "last": last, "n": n}
+
+
+def analyse(files: list, since_ns: Optional[int] = None, min_turnover: float = 5e6, fee_rt_bps: float = 22.0,
+            max_dev_bps: float = 500.0, basis_every: int = 10, progress=None, basis_cap: int = BASIS_CAP) -> dict:
+    col = _collect(files, since_ns, None, basis_every, basis_cap, progress)
+    tracks, turn, basis, vst, first, last = (col[k] for k in ("tracks", "turn", "basis", "vst", "first", "last"))
+    res = {"first_ns": first, "last_ns": last, "rounds": col["n"], "venues": {}, "pairs": [], "ranked": [],
+           "basis_n_max": max((len(x.xs) for x in basis.values()), default=0),
            "params": dict(min_turnover=min_turnover, fee_rt_bps=fee_rt_bps, max_dev_bps=max_dev_bps)}
     for (v, b), tr in tracks.items():
         st = vst[v]
         st["settles"] = st.get("settles", 0) + len(tr.settles)
         st["missed"] = st.get("missed", 0) + tr.missed
+        st["mismatch"] = st.get("mismatch", 0) + tr.int_mismatch
         st.setdefault("intervals", Counter())[tr.last_int] += 1
-    res["venues"] = {v: dict(s, settles=s.get("settles", 0), missed=s.get("missed", 0),
+    res["venues"] = {v: dict(s, settles=s.get("settles", 0), missed=s.get("missed", 0), mismatch=s.get("mismatch", 0),
                              intervals=dict(s.get("intervals", {}))) for v, s in vst.items()}
     if first is None:
         return res
@@ -417,8 +477,9 @@ def analyse(files: list, since_ns: Optional[int] = None, min_turnover: float = 5
         by_base[b].append(v)
     for b, vs in sorted(by_base.items()):
         for a, c in combinations(sorted(vs), 2):
-            res["pairs"].append(_pair(b, a, c, tracks[(a, b)], tracks[(c, b)], turn, basis.get((b, a, c), []),
-                                      lo_ms, mid, hi_ms + 1, min_turnover, fee_rt_bps, max_dev_bps))
+            bs = basis[(b, a, c)].xs if (b, a, c) in basis else []
+            res["pairs"].append(_pair(b, a, c, tracks[(a, b)], tracks[(c, b)], turn, bs, lo_ms, mid, hi_ms + 1,
+                                      min_turnover, fee_rt_bps, max_dev_bps))
     res["ranked"] = sorted((p for p in res["pairs"] if p["status"] == "ok"), key=lambda p: -p["oos_bps_day"])
     return res
 
@@ -450,6 +511,12 @@ def _pair(b, a, c, ta: Track, tc: Track, turn: dict, bs: list, lo: int, mid: int
     costs = [x[1] if sign > 0 else x[2] for x in bs]
     costs = [x for x in costs if x is not None]
     p["entry_bps_p50"] = _q(costs, 0.50)
+    p["consistent"] = _consistent(ta, tc, sign, lo, hi)
+    return p
+
+
+def _consistent(ta: Track, tc: Track, sign: int, lo: int, hi: int) -> Optional[float]:
+    """Share of UTC days (with settlements on both venues) whose funding difference follows the chosen side."""
     days, good = 0, 0
     for d in range(lo // DAY_MS, hi // DAY_MS + 1):
         (da, n1), (dc, n2) = _accrual(ta.settles, d * DAY_MS, (d + 1) * DAY_MS), _accrual(tc.settles, d * DAY_MS,
@@ -457,8 +524,7 @@ def _pair(b, a, c, ta: Track, tc: Track, turn: dict, bs: list, lo: int, mid: int
         if n1 and n2:
             days += 1
             good += sign * (da - dc) > 0
-    p["consistent"] = good / days if days else None
-    return p
+    return good / days if days else None
 
 
 def _n(x, fmt="{:.1f}") -> str:
@@ -474,12 +540,16 @@ def report(a: dict, top: int = 30) -> str:
            f"{md.utc(a['first_ns'])} → {md.utc(a['last_ns'])} ({hours:.1f} jam, {a['rounds']:,} round). Fee buka + tutup "
            f"kedua leg: **{P['fee_rt_bps']:g} bps** (asumsi taker dasar). Likuiditas minimal: turnover 24 jam "
            f"${P['min_turnover'] / 1e6:g} juta di KEDUA venue.", "", "## 1. Data", "",
-           "| Venue | Round ok | Round gagal | Koin (round terakhir) | Settlement terdeteksi | Terlewat | Interval (jam: koin) |",
-           "|---|---|---|---|---|---|---|"]
+           "| Venue | Round ok | Round gagal | Koin (round terakhir) | Settlement terdeteksi | Terlewat | Jarak label ≠ interval venue "
+           "| Interval dilaporkan (jam: koin) |", "|---|---|---|---|---|---|---|---|"]
     for v, s in sorted(a["venues"].items()):
         iv = ", ".join(f"{h:g}: {k}" for h, k in sorted(s["intervals"].items()))
-        out.append(f"| {v} | {s['ok']:,} | {s['err']:,} | {s['coins']:,} | {s['settles']:,} | {s['missed']:,} | {iv or '–'} |")
-    out += ["", "Terlewat = settlement yang observasi terakhirnya basi atau labelnya macet; tidak ditebak.", "",
+        out.append(f"| {v} | {s['ok']:,} | {s['err']:,} | {s['coins']:,} | {s['settles']:,} | {s['missed']:,} | "
+                   f"{s.get('mismatch', 0):,} | {iv or '–'} |")
+    out += ["", "Terlewat = settlement yang observasi terakhirnya basi atau labelnya macet, atau yang jatuh di celah data; "
+            "tidak ditebak. Panjang periode diambil dari jarak label venue bila pergantiannya terlihat tanpa celah "
+            "(B-16); kolom 'jarak label ≠ interval venue' menghitung settlement yang jaraknya berbeda dari interval yang "
+            "dilaporkan venue.", "",
             f"## 2. Peringkat pasangan (out-of-sample, {min(top, len(a['ranked']))} teratas dari {len(a['ranked'])})", "",
             "Sisi posisi dipilih dari **paruh pertama** jendela (short venue yang funding-nya lebih tinggi, long yang "
             "lain) dan dinilai hanya di **paruh kedua**. bps/hari dari notional satu leg, sebelum fee.", "",
@@ -501,7 +571,10 @@ def report(a: dict, top: int = 30) -> str:
     out += ["", f"Dari {len(rk)} pasangan yang dinilai: {len(pos)} positif di paruh 2, {len(week)} menutup fee dalam ≤ 7 "
             f"hari, {len(steady)} di antaranya searah pada ≥ 70 % hari.", "",
             "**Hari searah** = hari (UTC) ketika selisih funding mengikuti sisi yang dipilih. **Biaya masuk** = jual di bid "
-            "venue short, beli di ask venue long (selisih harga + spread, sekali; keluar kira-kira sama). **Basis** = "
+            "venue short, beli di ask venue long, sekali (selisih harga + spread). Saat keluar selisih harga itu dibayar balik: "
+            "biaya basis bersih = basis saat masuk − basis saat keluar, ditambah spread di kedua sisi; angka negatif di "
+            "kolom ini bukan untung. **Hari balik fee** = fee buka + tutup ÷ paruh 2 bps/hari; spread dan perubahan basis "
+            "tidak termasuk. **Basis** = "
             "mark venue pertama / venue kedua − 1. Hanya funding yang sudah settle yang dihitung.", "",
             "## 3. Dikecualikan", ""]
     why = Counter(p["status"] for p in a["pairs"] if p["status"] != "ok")
@@ -511,6 +584,229 @@ def report(a: dict, top: int = 30) -> str:
         out.append(f"- {names[k]}: {why.get(k, 0):,} pasangan")
     out += ["", "**Batas:** funding hanya; risiko basis saat buka/tutup, likuidasi leg yang merugi, dan transfer modal "
             "antar venue belum dihitung. Satu jendela pasar; paruh 2 yang positif belum menjamin bulan berikutnya.", ""]
+    return "\n".join(out)
+
+
+# ── forward test (G-11): choose on data before the cut with a fixed rule, then judge the choice on data after it ───────
+def _select(b: str, a: str, c: str, ta: Track, tc: Track, turn: dict, bs: list, lo: int, hi: int, rule: dict):
+    fa, na = _accrual(ta.settles, lo, hi)
+    fc, nc = _accrual(tc.settles, lo, hi)
+    if min(na, nc) < rule["min_settles"]:
+        return None
+    sp = 24e4 * (fa - fc)                                   # bps/day for short a / long c
+    marks = [x[0] for x in bs]
+    if sp == 0 or not marks or abs(statistics.median(marks)) > rule["max_dev_bps"]:
+        return None
+    sign = 1 if sp > 0 else -1
+    width = _q(marks, 0.90) - _q(marks, 0.10)
+    tmin = min(turn.get((a, b)) or 0.0, turn.get((c, b)) or 0.0)
+    cons = _consistent(ta, tc, sign, lo, hi)
+    if tmin < rule["min_turnover"] or width > rule["max_basis_width_bps"] or cons is None or cons < rule["min_consistent"]:
+        return None
+    return {"base": b, "a": a, "b": c, "short": a if sign > 0 else c, "long": c if sign > 0 else a,
+            "spread_bps_day": abs(sp), "consistent": cons, "basis_width": width, "turnover_min": tmin}
+
+
+def _day(ns: int) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(ns / 1e9))
+
+
+def forward(files: list, cut_ns: int, capital: float = 1000.0, fee_rt_bps: float = 22.0, rule: Optional[dict] = None,
+            basis_every: int = 10, progress=None) -> dict:
+    """Pairs chosen by `rule` from rounds before `cut_ns` only; each is entered at the first round at or after the cut
+    with quotes on both venues (sell the short venue's bid, buy the long venue's ask) and marked out at the last such round
+    (buy the short venue's ask, sell the long venue's bid). Funding = settlements after the entry, short receives its
+    rate, long pays its rate; settlements missed in data gaps are filled with that venue's mean settled rate in the
+    window and counted. Leverage 1x per leg: capital = 2 x notional per leg, split equally over the entered pairs."""
+    rule = dict(FWD_RULE, **(rule or {}))
+    sel = _collect(files, None, cut_ns, basis_every, BASIS_CAP, progress)
+    fw = {"cut_ns": cut_ns, "sel_first_ns": sel["first"], "sel_last_ns": sel["last"], "rule": rule, "capital": capital,
+          "fee_rt_bps": fee_rt_bps, "selected": [], "candidates": 0, "pairs_seen": 0, "eval_first_ns": None,
+          "eval_last_ns": None, "per_leg_usd": None, "usd_total": 0.0, "usd_per_day": None, "pct_year": None,
+          "eval_days": 0.0, "daily": []}
+    if sel["first"] is None:
+        return fw
+    lo, hi = sel["first"] // 1_000_000, cut_ns // 1_000_000
+    by_base = defaultdict(list)
+    for (v, b) in sel["tracks"]:
+        by_base[b].append(v)
+    cands = []
+    for b, vs in sorted(by_base.items()):
+        for a, c in combinations(sorted(vs), 2):
+            fw["pairs_seen"] += 1
+            smp = sel["basis"].get((b, a, c))
+            m = _select(b, a, c, sel["tracks"][(a, b)], sel["tracks"][(c, b)], sel["turn"], smp.xs if smp else [],
+                        lo, hi, rule)
+            if m:
+                cands.append(m)
+    fw["candidates"] = len(cands)
+    seen: set = set()
+    for m in sorted(cands, key=lambda x: -x["spread_bps_day"]):
+        if rule["one_per_coin"] and m["base"] in seen:
+            continue
+        seen.add(m["base"])
+        fw["selected"].append(m)
+        if len(fw["selected"]) >= rule["top"]:
+            break
+    del sel
+    _evaluate(files, cut_ns, fw, fee_rt_bps, progress)
+    ent = [p for p in fw["selected"] if p["entered"]]
+    if ent:
+        n_leg = capital / (2 * len(ent))
+        fw["per_leg_usd"] = n_leg
+        fw["usd_total"] = sum(p["net_bps"] for p in ent) / 1e4 * n_leg
+        days = sorted({d["day"] for p in ent for d in p["daily"]})
+        for day in days:
+            usd = 0.0
+            for p in ent:
+                rows = [d for d in p["daily"] if d["day"] <= day]
+                if rows:
+                    usd += rows[-1]["net_bps"] / 1e4 * n_leg
+            fw["daily"].append({"day": day, "usd": usd})
+    if fw["eval_first_ns"] is not None and fw["eval_last_ns"] > fw["eval_first_ns"]:
+        fw["eval_days"] = (fw["eval_last_ns"] - fw["eval_first_ns"]) / (DAY_MS * 1e6)
+        if ent:
+            fw["usd_per_day"] = fw["usd_total"] / fw["eval_days"]
+            fw["pct_year"] = fw["usd_per_day"] * 365 / capital * 100
+    return fw
+
+
+def _evaluate(files: list, cut_ns: int, fw: dict, fee: float, progress=None) -> None:
+    sel = fw["selected"]
+    need = {}
+    for p in sel:
+        need[(p["short"], p["base"])] = Track()
+        need[(p["long"], p["base"])] = Track()
+        p.update(entered=False, entry_ns=None, exit_ns=None, adv_short=0.0, adv_long=0.0, funding_bps=None,
+                 price_bps=None, fee_bps=fee, net_bps=None, n_settles=(0, 0), missed=0, daily=[], _days={})
+    n = 0
+    for path in files:
+        for ns, payload in md.read_file(path):
+            if payload.startswith("#") or ns < cut_ns:
+                continue
+            try:
+                rnd = json.loads(payload)
+            except ValueError:
+                continue
+            t_ns = int(rnd.get("t", ns))
+            fw["eval_first_ns"] = t_ns if fw["eval_first_ns"] is None else fw["eval_first_ns"]
+            fw["eval_last_ns"] = t_ns
+            t_ms = t_ns // 1_000_000
+            n += 1
+            qs = {v: s.get("q") or {} for v, s in (rnd.get("v") or {}).items()}
+            for (v, b), tr in need.items():
+                r = qs.get(v, {}).get(b)
+                if r:
+                    tr.observe(t_ms, r[R_RATE], r[R_NEXT], r[R_INT])
+            for p in sel:
+                rs, rl = qs.get(p["short"], {}).get(p["base"]), qs.get(p["long"], {}).get(p["base"])
+                if not rs or not rl:
+                    continue
+                if not p["entered"]:
+                    if not (rs[R_BID] and rl[R_ASK] and rs[R_MARK] and rl[R_MARK]):
+                        continue
+                    p.update(entered=True, entry_ns=t_ns, _in=(rs[R_BID], rl[R_ASK]), _m0=(rs[R_MARK], rl[R_MARK]))
+                if rs[R_MARK]:
+                    p["adv_short"] = max(p["adv_short"], rs[R_MARK] / p["_m0"][0] - 1)
+                if rl[R_MARK]:
+                    p["adv_long"] = max(p["adv_long"], 1 - rl[R_MARK] / p["_m0"][1])
+                if rs[R_ASK] and rl[R_BID]:
+                    p["exit_ns"] = t_ns
+                    p["_out"] = (rs[R_ASK], rl[R_BID])
+                    p["_days"][_day(t_ns)] = (t_ms, rs[R_ASK], rl[R_BID])
+            if progress and n % 2000 == 0:
+                progress(f"… evaluasi {n:,} rounds, until {md.utc(t_ns)}")
+    for p in sel:
+        days = p.pop("_days")
+        if not p["entered"] or p["exit_ns"] is None:
+            p["entered"] = False
+            continue
+        ts, tl = need[(p["short"], p["base"])], need[(p["long"], p["base"])]
+        e, x = p["entry_ns"] // 1_000_000, p["exit_ns"] // 1_000_000
+        rs_all = [r for T, r, _ in ts.settles if e < T <= x]
+        rl_all = [r for T, r, _ in tl.settles if e < T <= x]
+        mean_s = sum(rs_all) / len(rs_all) if rs_all else 0.0
+        mean_l = sum(rl_all) / len(rl_all) if rl_all else 0.0
+        in_s, in_l = p["_in"]
+
+        def funding(t_end: int) -> float:
+            got = sum(r for T, r, _ in ts.settles if e < T <= t_end) - sum(r for T, r, _ in tl.settles if e < T <= t_end)
+            ms = sum(1 for T in ts.missed_at if e < T <= t_end)
+            ml = sum(1 for T in tl.missed_at if e < T <= t_end)
+            return (got + ms * mean_s - ml * mean_l) * 1e4
+
+        def price(out_s: float, out_l: float) -> float:
+            return ((in_s - out_s) / in_s + (out_l - in_l) / in_l) * 1e4
+
+        p["funding_bps"] = funding(x)
+        p["price_bps"] = price(*p["_out"])
+        p["net_bps"] = p["funding_bps"] + p["price_bps"] - fee
+        p["n_settles"] = (len(rs_all), len(rl_all))
+        p["missed"] = sum(1 for T in ts.missed_at if e < T <= x) + sum(1 for T in tl.missed_at if e < T <= x)
+        for day, (t_end, out_s, out_l) in sorted(days.items()):
+            f = funding(t_end)
+            p["daily"].append({"day": day, "funding_bps": f, "net_bps": f + price(out_s, out_l) - fee})
+
+
+def _usd(x: float) -> str:
+    return f"{'−' if x < 0 else ''}${abs(x):,.2f}"
+
+
+def report_forward(fw: dict) -> str:
+    R = fw["rule"]
+    out = ["# Funding — uji ke depan (aturan pemilihan dikunci)", ""]
+    rule = (f"Aturan (dikunci 2026-12-07 dan 2026-12-09, sebelum data evaluasi dibaca): turnover 24 jam ≥ "
+            f"${R['min_turnover'] / 1e6:g} juta di kedua venue; searah pada ≥ {100 * R['min_consistent']:.0f} % hari; lebar "
+            f"basis mark p10–p90 ≤ {R['max_basis_width_bps']:g} bps; ≥ {R['min_settles']} settlement per venue; "
+            f"{'satu pasangan per koin; ' if R['one_per_coin'] else ''}{R['top']} teratas menurut selisih funding "
+            "SELURUH jendela seleksi. Sisi: short venue yang funding-nya lebih tinggi.")
+    if fw["sel_first_ns"] is None:
+        return "\n".join(out + ["Tidak ada data seleksi sebelum titik potong.", ""])
+    out += [f"Seleksi: {md.utc(fw['sel_first_ns'])} → {md.utc(fw['cut_ns'])}. " + (
+            f"Evaluasi: {md.utc(fw['eval_first_ns'])} → {md.utc(fw['eval_last_ns'])} ({24 * fw['eval_days']:.1f} jam)."
+            if fw["eval_first_ns"] is not None else "Evaluasi: belum ada data evaluasi sesudah titik potong."), "",
+            rule, "", f"## 1. Pasangan terpilih ({len(fw['selected'])} dari {fw['candidates']:,} yang lolos aturan, "
+            f"{fw['pairs_seen']:,} pasangan dilihat)", "",
+            "| Koin | Pasangan | Short / long | Selisih seleksi (bps/hari) | Hari searah | Lebar basis (bps) | "
+            "Turnover min ($ juta) |", "|---|---|---|---|---|---|---|"]
+    for p in fw["selected"]:
+        out.append(f"| {p['base']} | {p['a']} / {p['b']} | {p['short']} / {p['long']} | {p['spread_bps_day']:.2f} | "
+                   f"{100 * p['consistent']:.0f} % | {p['basis_width']:.1f} | {p['turnover_min'] / 1e6:,.1f} |")
+    if not fw["selected"]:
+        out.append("| (tidak ada pasangan yang lolos aturan) | | | | | | |")
+    out += ["", "## 2. Hasil per pasangan (bps dari notional satu leg, leverage 1×)", "",
+            "| Koin | Short / long | Masuk (UTC) | Settlement short / long | Terlewat | Funding | Harga masuk → keluar | "
+            "Fee | **Net** | Gerak merugikan maks short / long |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for p in fw["selected"]:
+        if not p.get("entered"):
+            out.append(f"| {p['base']} | {p['short']} / {p['long']} | tidak masuk (tidak ada kutipan kedua venue) "
+                       "| | | | | | | |")
+            continue
+        out.append(f"| {p['base']} | {p['short']} / {p['long']} | {md.utc(p['entry_ns'])} | {p['n_settles'][0]} / "
+                   f"{p['n_settles'][1]} | {p['missed']} | {p['funding_bps']:.1f} | {p['price_bps']:.1f} | "
+                   f"−{p['fee_bps']:g} | **{p['net_bps']:.1f}** | {100 * p['adv_short']:.1f} % / {100 * p['adv_long']:.1f} % |")
+    out += ["", "**Harga masuk → keluar** = jual di bid / beli di ask saat masuk, kebalikannya pada round terakhir: memuat "
+            "perubahan basis dan spread. **Terlewat** = settlement di celah data, diisi rata-rata settlement venue itu. "
+            "**Gerak merugikan** = kenaikan mark terbesar untuk leg short, penurunan terbesar untuk leg long, sejak masuk: "
+            "sekitar 50 % sudah cukup untuk melikuidasi leg short pada leverage 2× (pada 1× mendekati 100 %); angka ini menentukan "
+            "berapa margin cadangan yang perlu.", "", "## 3. Portofolio", ""]
+    if fw["per_leg_usd"] is None:
+        out += ["Belum ada pasangan yang masuk.", ""]
+    else:
+        out += [f"- Modal ${fw['capital']:,.0f}, {sum(1 for p in fw['selected'] if p.get('entered'))} pasangan, "
+                f"${fw['per_leg_usd']:,.2f} per leg (leverage 1×).",
+                f"- Net bila semua ditutup di akhir data: **{_usd(fw['usd_total'])}**"
+                + (f" = {_usd(fw['usd_per_day'])}/hari = {fw['pct_year']:.1f} %/tahun dari modal."
+                   if fw["usd_per_day"] is not None else "."),
+                "- Fee buka + tutup sudah dipotong penuh walau jendela pendek: hasil hari-hari pertama tampak lebih buruk "
+                "daripada posisi yang ditahan lama.", ""]
+    out += ["## 4. Per hari (net portofolio bila ditutup di akhir hari itu)", "", "| Hari | $ |", "|---|---|"]
+    for d in fw["daily"]:
+        out.append(f"| {d['day']} | {_usd(d['usd'])} |")
+    if not fw["daily"]:
+        out.append("| – | – |")
+    out += ["", "**Batas:** kutipan diambil tiap 60 s (bukan isi order nyata); funding dihitung dari notional saat masuk; "
+            "transfer modal antar venue, rate limit, dan legalitas (G-18) di luar model.", ""]
     return "\n".join(out)
 
 
@@ -534,6 +830,16 @@ def probe(venues: list, fetcher, log: Callable[[str], None] = print) -> int:
     return 1 if bad else 0
 
 
+def _parse_utc(s: str) -> int:
+    v = s.strip().rstrip("Zz").replace(" ", "T")
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+        try:
+            return calendar.timegm(time.strptime(v, fmt)) * 10**9
+        except ValueError:
+            pass
+    raise argparse.ArgumentTypeError(f"not a UTC time like 2026-12-07T15:00Z: {s!r}")
+
+
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default="fscan", help="output directory for recording (default ./fscan)")
@@ -547,7 +853,21 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--min-turnover", type=float, default=5e6, help="with --report: 24 h turnover in USD on both venues")
     ap.add_argument("--fee-rt-bps", type=float, default=22.0, help="with --report: open + close fee, both legs")
     ap.add_argument("--top", type=int, default=30)
+    ap.add_argument("--forward-from", type=_parse_utc, default=None, metavar="UTC",
+                    help="with --report: forward test, choose on data before this time (e.g. 2026-12-07T15:00Z)")
+    ap.add_argument("--capital", type=float, default=1000.0, help="with --forward-from: capital in USD (default 1000)")
     a = ap.parse_args(argv)
+    if a.forward_from is not None:
+        if not a.report:
+            ap.error("--forward-from needs --report DIR")
+        if a.last_hours is not None:
+            ap.error("--forward-from uses all data before the cut; drop --last-hours")
+        if a.capital <= 0:
+            ap.error("--capital must be > 0")
+        fw = forward(round_files(a.report), a.forward_from, a.capital, a.fee_rt_bps,
+                     progress=lambda m: print(m, file=sys.stderr, flush=True))
+        print(report_forward(fw))
+        return 0
     if a.report:
         if a.last_hours is not None and a.last_hours <= 0:
             ap.error("--last-hours must be > 0")

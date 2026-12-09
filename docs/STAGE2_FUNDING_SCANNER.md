@@ -15,7 +15,11 @@ python3 tools/funding_scanner.py --probe                           # sekali: tia
 bash tools/install_funding_scanner_service.sh                       # service, data di ~/fscan
 journalctl -u funding-scanner -n 20                                 # status tiap 10 menit
 python3 tools/funding_scanner.py --report ~/fscan --last-hours 336 > ~/fscan_report.txt
+python3 tools/funding_scanner.py --report ~/fscan --forward-from 2026-12-07T15:00Z --capital 1000 > ~/fscan_forward.txt
 ```
+
+Uji ke depan (§9): `--forward-from` memilih pasangan dari data SEBELUM waktu itu dengan aturan yang dikunci, lalu
+menilainya pada data SESUDAHNYA. Tidak bisa digabung dengan `--last-hours`.
 
 Opsi laporan: `--min-turnover 5e6` (USD 24 jam di KEDUA venue), `--fee-rt-bps 22` (buka + tutup kedua leg), `--top 30`.
 
@@ -35,13 +39,22 @@ dibandingkan. Ticker yang sama tetapi token berbeda (umum di koin ekor) dibuang 
 
 - **Settlement**: label periode (waktu settle T) berganti sesaat SESUDAH T (pelajaran B-13). Rate yang settle = observasi
   terakhir yang masih berlabel T, bila dilihat paling lama 10 menit sebelum T dan paling lambat 5 menit sesudah T. Selain
-  itu **terlewat** (dihitung, tidak ditebak). Label yang melompat beberapa periode = beberapa settlement terlewat.
+  itu **terlewat** (dihitung, tidak ditebak). Settlement di dalam celah data (observasi berjarak > 30 menit) juga
+  terlewat; jumlahnya ditaksir dari jarak label terakhir yang diketahui.
+- **Panjang periode** (B-16, 2026-12-09) = jarak antara label lama dan label baru bila pergantiannya terlihat tanpa
+  celah, BUKAN interval yang dilaporkan venue. Binance bisa melaporkan interval yang tidak sama dengan jadwalnya sendiri;
+  aturan lama lalu menghitung satu settlement "terlewat" per settlement dan membagi rate dengan jam yang salah. Kolom
+  "jarak label ≠ interval venue" di §1 laporan menghitung kejadiannya.
 - **Akrual per jam** = jumlah rate yang settle ÷ jam yang dicakupnya, jadi venue 1 jam, 4 jam, dan 8 jam sebanding.
 - **Tanpa hindsight**: jendela dibagi dua. Sisi (short venue yang funding-nya lebih tinggi, long yang lain) dipilih dari
   **paruh pertama**, dinilai hanya di **paruh kedua**. Ini menjawab "apakah selisihnya bertahan", bukan "berapa yang
   terbaik bila kita sudah tahu".
 - **Hari searah**: persen hari UTC ketika selisih mengikuti sisi yang dipilih.
-- **Biaya masuk**: jual di bid venue short, beli di ask venue long (selisih harga + spread, sekali).
+- **Biaya masuk**: jual di bid venue short, beli di ask venue long (selisih harga + spread). Ini BUKAN biaya sekali
+  jalan: saat keluar, selisih harga itu dibayar balik. Biaya basis bersih = basis saat masuk − basis saat keluar, ditambah
+  spread di kedua sisi; angka negatif di kolom ini bukan untung. (Versi sebelum 2026-12-09 menulis "keluar kira-kira
+  sama", keliru.)
+- **Hari balik fee** = fee buka + tutup (22 bps) ÷ paruh 2 bps/hari; spread dan perubahan basis tidak termasuk.
 - **Dikecualikan**: likuiditas (turnover 24 jam < batas di salah satu venue), identitas (median basis mark > 500 bps),
   data kurang (< 2 settlement per venue per paruh).
 
@@ -60,8 +73,9 @@ Bila tidak ada, jalur 1 ditutup.
 
 ## 6. Tes
 
-`tools/tests/test_funding_scanner.py` (37 tes; parser dengan field dari dokumen resmi, scanner dengan fetcher palsu,
-settlement, out-of-sample, filter, laporan, CLI). Mutation 31/31 + 5/5 (OKX) tertangkap
+`tools/tests/test_funding_scanner.py` (57 tes; parser dengan field dari dokumen resmi, scanner dengan fetcher palsu,
+settlement, panjang periode dari jarak label (B-16), sampel basis berbatas, out-of-sample, uji ke depan, filter, laporan,
+CLI). Mutation 31/31 + 5/5 (OKX), lalu 22/22 untuk B-16 dan uji ke depan
 (`docs/review/stage2/REGRESSION_LOG.md`).
 
 ## 7. Probe pertama di md-tokyo (2026-12-01)
@@ -75,3 +89,49 @@ settlement, out-of-sample, filter, laporan, CLI). Mutation 31/31 + 5/5 (OKX) ter
 
 Contoh BTC: funding Binance +0,92, Bitget −0,43, Bybit +1,00, OKX +0,67 bps/8 jam; mark 60.647,7 / 60.650,0 / 60.657,0 /
 60.649,8; turnover 24 jam $15,5 / 3,6 / 6,5 / 8,5 miliar. Semua venue settle berikutnya 16:00Z.
+
+## 8. Laporan pertama (150,6 jam, sampai 2026-12-07)
+
+- 489 pasangan dinilai; 306 positif di paruh 2; 107 menutup fee 22 bps dalam ≤ 7 hari; **70** di antaranya searah pada
+  ≥ 70 % hari.
+- Teratas: FIGHT short Binance / long Bybit 48,5 → 48,1 bps/hari (paruh 1 → 2), searah 100 % hari, basis p10–p90
+  0,9–31,1 bps, turnover min $17,5 juta; POWER Binance/Bybit 22,8; PEPE Bybit/Binance 19,0.
+- Catatan yang membuat angka ini belum bisa dipakai langsung:
+  - paruh 2 hanya ±3 hari, dan peringkat diurutkan MENURUT paruh 2 (seleksi pada data penilaian);
+  - banyak kandidat adalah listing baru atau perp saham/ETF (MSTU, SOXS, KORU): funding tinggi sering turun cepat;
+  - **Binance 530 settlement terlewat (2,3 %; venue lain ≤ 0,1 %)** → ditelusuri menjadi B-16: bila interval yang
+    dilaporkan Binance lebih pendek dari jarak jadwalnya, rate dibagi jam yang terlalu sedikit, jadi **bps/hari pasangan
+    yang melibatkan Binance bisa terhitung sampai dua kali lipat**. FIGHT dan POWER (keduanya short Binance) harus dibaca
+    ulang dengan laporan sesudah perbaikan.
+  - risiko likuidasi leg yang merugi belum diukur.
+
+## 9. Uji ke depan dengan aturan dikunci (2026-12-09)
+
+Tujuan: memisahkan "memilih" dari "menilai". Aturan pemilihan ditetapkan di chat 2026-12-07, dilengkapi 2026-12-09
+(satu pasangan per koin, ≥ 2 settlement per venue, identitas ≤ 500 bps) **sebelum data sesudah titik potong dibaca**, dan
+disimpan di kode (`FWD_RULE`). Mengubah aturan setelah melihat hasil = hindsight; aturan baru harus diberi nama baru dan
+titik potong baru.
+
+**Seleksi** (data sebelum titik potong **2026-12-07T15:00Z**):
+
+1. turnover 24 jam ≥ $10 juta di KEDUA venue;
+2. searah pada ≥ 70 % hari UTC (selisih harian mengikuti sisi yang dipilih);
+3. lebar basis mark p10–p90 ≤ 60 bps; median basis ≤ 500 bps (identitas);
+4. ≥ 2 settlement per venue;
+5. urut menurut selisih funding **seluruh** jendela seleksi (bukan paruh 2), satu pasangan per koin (yang selisihnya
+   terbesar), ambil 10 teratas.
+
+Sisi: short di venue yang funding-nya lebih tinggi selama seleksi; sisi tidak diubah sesudahnya.
+
+**Evaluasi** (data sesudah titik potong): masuk pada round pertama yang punya kutipan di kedua venue (jual bid venue
+short, beli ask venue long), keluar di round terakhir (beli ask short, jual bid long). Funding = settlement sesudah
+masuk (short menerima rate-nya, long membayar rate-nya); settlement yang jatuh di celah data diisi rata-rata settlement
+venue itu dan dihitung di kolom "terlewat". Fee 22 bps per pasangan. Modal dibagi rata: notional per leg = modal ÷ (2 ×
+pasangan yang masuk), leverage 1×. Juga dilaporkan: gerak harga merugikan terbesar per leg (kenaikan mark untuk short,
+penurunan untuk long) dan net portofolio bila ditutup di akhir tiap hari.
+
+**Yang belum masuk model**: fill nyata (kutipan tiap 60 s), transfer modal antar venue, rate limit, legalitas (G-18).
+
+**Kriteria (usulan; keputusan Jansen ±14–21 Des)**: net portofolio sesudah fee positif dan di atas biaya infrastruktur
+yang dibutuhkan untuk menjalankannya (VM kecil + IP statis), pada hari-hari biasa (tidak bergantung pada satu koin),
+tanpa leg yang geraknya mendekati batas likuidasi pada leverage yang direncanakan. Bila tidak, jalur 1 ditutup.

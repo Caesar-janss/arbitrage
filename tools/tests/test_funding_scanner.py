@@ -432,3 +432,229 @@ class ReportTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── B-16: the label spacing, not the venue's reported interval, says how long a period was ────────────────────────────
+class IntervalTest(unittest.TestCase):
+    T = nxt(START)
+
+    def test_a_reported_interval_shorter_than_the_label_spacing_counts_no_missed_settlement(self):
+        tr, T = fs.Track(), self.T
+        for k, r in enumerate((0.0001, 0.0002, 0.0003)):                        # venue says 4 h, settles every 8 h
+            tr.observe(T + k * 8 * H - 60_000, r, T + k * 8 * H, 4)
+            tr.observe(T + k * 8 * H + 60_000, r + 0.0001, T + (k + 1) * 8 * H, 4)
+        self.assertEqual(tr.missed, 0)
+        self.assertEqual(tr.settles, [(T, 0.0001, 4), (T + 8 * H, 0.0002, 8.0), (T + 16 * H, 0.0003, 8.0)])
+        self.assertEqual(tr.int_mismatch, 2)
+
+    def test_a_reported_interval_longer_than_the_label_spacing_gives_the_real_period(self):
+        tr, T = fs.Track(), self.T
+        for k in range(3):                                                    # venue says 8 h, settles every 4 h
+            tr.observe(T + k * 4 * H - 60_000, 0.0001, T + k * 4 * H, 8)
+            tr.observe(T + k * 4 * H + 60_000, 0.0001, T + (k + 1) * 4 * H, 8)
+        self.assertEqual([s[2] for s in tr.settles], [8, 4.0, 4.0])
+        self.assertEqual((tr.missed, tr.int_mismatch), (0, 2))
+
+    def test_after_a_gap_the_known_spacing_estimates_the_missed_settlements_and_is_forgotten(self):
+        tr, T = fs.Track(), self.T
+        tr.observe(T - 60_000, 0.0001, T, 4)
+        tr.observe(T + 60_000, 0.0001, T + 8 * H, 4)                          # spacing 8 h learned
+        tr.observe(T + 8 * H + 30 * 60_000, 0.0001, T + 16 * H, 4)            # down 8.5 h: T + 8 h missed, nothing else
+        self.assertEqual((tr.missed, tr.missed_at), (1, [T + 8 * H]))
+        self.assertIsNone(tr.period_h)
+
+    def test_missed_settlement_times_are_kept(self):
+        tr, T = fs.Track(), self.T
+        tr.observe(T - 60_000, 0.0001, T, 8)
+        tr.observe(T + 16 * H + 60_000, 0.0009, T + 24 * H, 8)
+        self.assertEqual(tr.missed_at, [T + 8 * H, T + 16 * H])
+
+    def test_a_gap_shorter_than_half_an_hour_cannot_hide_a_settlement(self):
+        tr, T = fs.Track(), self.T
+        tr.observe(T - 9 * 60_000, 0.0001, T, 4)                              # last old label 9 min before T
+        tr.observe(T + 20 * 60_000, 0.0001, T + 8 * H, 4)                     # 29 min later: continuous
+        self.assertEqual((tr.missed, tr.period_h), (0, 8.0))
+
+    def test_analysis_accrues_per_real_period_and_reports_the_mismatch(self):
+        root = tempfile.mkdtemp()
+        try:
+            write_rounds(root, {"binance": lambda t: {"X": row(0.0003, nxt(t, 8), 4.0)},
+                                "bybit": const(0.0001)}, 96)
+            a = fs.analyse(fs.round_files(root))
+            p = [x for x in a["pairs"] if x["base"] == "X"][0]
+            self.assertAlmostEqual(p["oos_bps_day"], 6.0, places=6)          # old rule: 15 (rate over 4 h)
+            self.assertEqual(a["venues"]["binance"]["missed"], 0)            # old rule: one per settlement
+            self.assertGreater(a["venues"]["binance"]["mismatch"], 0)
+            self.assertEqual(a["venues"]["bybit"]["mismatch"], 0)
+            self.assertIn("Jarak label ≠ interval venue", fs.report(a))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class SampleTest(unittest.TestCase):
+    def test_a_capped_sample_stays_uniform_and_bounded(self):
+        s = fs.Sample(cap=4)
+        for i in range(100):
+            s.add(i)
+        self.assertLessEqual(len(s.xs), 4)
+        self.assertGreater(s.stride, 1)
+        self.assertEqual(s.xs, list(range(0, 100, s.stride)))
+        self.assertEqual(s.q(0.0), 0)
+
+    def test_basis_samples_are_capped_in_the_analysis(self):
+        root = tempfile.mkdtemp()
+        try:
+            write_rounds(root, {"binance": const(0.0003, mark=100.05), "bybit": const(0.0001)}, 96)   # 1,152 rounds
+            a = fs.analyse(fs.round_files(root), basis_every=1, basis_cap=64)
+            self.assertLessEqual(a["basis_n_max"], 64)
+            self.assertGreater(a["basis_n_max"], 16)
+            self.assertAlmostEqual([p for p in a["pairs"] if p["base"] == "X"][0]["basis_p50"], 5.0, places=6)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_the_entry_cost_column_is_not_presented_as_a_one_way_gain(self):
+        root = tempfile.mkdtemp()
+        try:
+            write_rounds(root, {"binance": const(0.0003), "bybit": const(0.0001)}, 48)
+            txt = fs.report(fs.analyse(fs.round_files(root)))
+            self.assertNotIn("keluar kira-kira sama", txt)
+            self.assertIn("dibayar balik", txt)
+            self.assertIn("spread dan perubahan basis tidak termasuk", txt)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+# ── forward test: the pair choice is made on data before the cut only, then judged after it ───────────────────────────
+CUT = START + 72 * H                                                          # 2026-12-04 00:01Z, on the 5-min grid
+LAST = START + 144 * H - 5 * 60_000                                           # last round written for 144 h
+
+
+def price_bps(in_s=99.99, in_l=100.01, out_s=100.01, out_l=99.99):
+    return ((in_s - out_s) / in_s + (out_l - in_l) / in_l) * 1e4
+
+
+class ForwardTest(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def run_fw(self, specs, hours=144.0, **kw):
+        write_rounds(self.root, specs, hours)
+        return fs.forward(fs.round_files(self.root), CUT * 10**6, **kw)
+
+    def one(self, fw):
+        self.assertEqual(len(fw["selected"]), 1, fw["selected"])
+        return fw["selected"][0]
+
+    def test_the_rule_filters_and_one_pair_per_coin(self):
+        def bn(t):
+            d = (t - START) // (24 * H)
+            return {"X": row(0.0003, nxt(t)),                                       # 6 bps/day vs bybit
+                    "Y": row(0.0009, nxt(t), turn=5e6),                             # thin: out
+                    "Z": row(0.0006, nxt(t), mark=101.0 if (t // (5 * 60_000)) % 3 == 0 else 100.0),   # wide basis: out
+                    "W": row(0.0010 if d == 0 else 0.00005, nxt(t)),                # right way 2 days of 3: out
+                    "Q": row(0.0001 if t < CUT else 0.0020, nxt(t)),                # only after the cut: never
+                    "V": row(0.0012, nxt(t), turn=5e6 if t < CUT else 5e7),          # thick only after the cut: out
+                    "U": row(0.0011, nxt(t), mark=100.0 if t < CUT or (t // (5 * 60_000)) % 3 else 101.0)}   # in
+        fw = self.run_fw({"binance": bn, "bybit": lambda t: {k: row(0.0001, nxt(t)) for k in "XYZWQVU"},
+                          "okx": lambda t: {"X": row(0.00005, nxt(t))}})            # X binance/okx 7.5 > binance/bybit 6
+        self.assertEqual([(p["base"], p["a"], p["b"], p["short"], p["long"]) for p in fw["selected"]],
+                         [("U", "binance", "bybit", "binance", "bybit"), ("X", "binance", "okx", "binance", "okx")])
+        self.assertAlmostEqual(fw["selected"][1]["spread_bps_day"], 7.5, places=6)
+        self.assertEqual(fw["candidates"], 4)                                        # U and the three X pairs
+
+    def test_top_n_by_spread_over_the_whole_selection_window(self):
+        def bn(t):
+            return {c: row(0.0001 + 0.0001 * (i + 1), nxt(t)) for i, c in enumerate("ABCDEFGHIJKL")}
+        fw = self.run_fw({"binance": bn, "bybit": lambda t: {c: row(0.0001, nxt(t)) for c in "ABCDEFGHIJKL"}})
+        self.assertEqual([p["base"] for p in fw["selected"]], list("LKJIHGFEDC"))
+
+    def test_pnl_of_a_constant_spread(self):
+        fw = self.run_fw({"binance": const(0.0003), "bybit": const(0.0001)}, capital=1000.0)
+        p = self.one(fw)
+        self.assertEqual((p["entry_ns"], p["exit_ns"]), (CUT * 10**6, LAST * 10**6))
+        self.assertEqual(p["n_settles"], (8, 8))                                   # Dec 4 08:00 ... Dec 6 16:00
+        self.assertAlmostEqual(p["funding_bps"], 16.0, places=6)
+        self.assertAlmostEqual(p["price_bps"], price_bps(), places=6)
+        self.assertAlmostEqual(p["net_bps"], 16.0 + price_bps() - 22.0, places=6)
+        self.assertAlmostEqual(fw["per_leg_usd"], 500.0, places=9)
+        self.assertAlmostEqual(fw["usd_total"], p["net_bps"] / 1e4 * 500.0, places=9)
+        self.assertAlmostEqual(fw["usd_per_day"], fw["usd_total"] / ((LAST - CUT) / (24 * H)), places=9)
+
+    def test_no_hindsight_the_side_chosen_before_the_cut_is_kept(self):
+        fw = self.run_fw({"binance": lambda t: {"X": row(0.0003 if t < CUT else -0.0003, nxt(t))},
+                          "bybit": const(0.0001)})
+        p = self.one(fw)
+        self.assertEqual(p["short"], "binance")
+        self.assertAlmostEqual(p["funding_bps"], -32.0, places=6)
+
+    def test_settlements_before_the_entry_do_not_count(self):
+        def by(t):
+            return None if CUT <= t < CUT + 9 * H else {"X": row(0.0001, nxt(t))}
+        p = self.one(self.run_fw({"binance": const(0.0003), "bybit": by}))
+        self.assertEqual(p["entry_ns"], (CUT + 9 * H) * 10**6)
+        self.assertAlmostEqual(p["funding_bps"], 14.0, places=6)                   # Dec 4 08:00 is before the entry
+
+    def test_missed_settlements_are_filled_with_that_venues_mean_and_counted(self):
+        def by(t):
+            return None if CUT + 30 * H <= t < CUT + 50 * H else {"X": row(0.0001, nxt(t))}
+        p = self.one(self.run_fw({"binance": const(0.0003), "bybit": by}))
+        self.assertEqual(p["missed"], 3)
+        self.assertAlmostEqual(p["funding_bps"], 16.0, places=6)
+
+    def test_largest_adverse_move_per_leg(self):
+        def bn(t):
+            m = 130.0 if CUT + 24 * H <= t < CUT + 25 * H else 100.0
+            return {"X": row(0.0003, nxt(t), mark=m)}
+        def by(t):
+            m = 80.0 if CUT + 30 * H <= t < CUT + 31 * H else 100.0
+            return {"X": row(0.0001, nxt(t), mark=m)}
+        p = self.one(self.run_fw({"binance": bn, "bybit": by}))
+        self.assertAlmostEqual(p["adv_short"], 0.30, places=9)
+        self.assertAlmostEqual(p["adv_long"], 0.20, places=9)
+
+    def test_daily_rows_if_closed_at_the_end_of_each_day(self):
+        fw = self.run_fw({"binance": const(0.0003), "bybit": const(0.0001)})
+        p = self.one(fw)
+        self.assertEqual([d["day"] for d in p["daily"]], ["2026-12-04", "2026-12-05", "2026-12-06"])
+        self.assertEqual([round(d["funding_bps"], 6) for d in p["daily"]], [4.0, 10.0, 16.0])
+        self.assertAlmostEqual(p["daily"][-1]["net_bps"], p["net_bps"], places=9)
+        self.assertAlmostEqual(fw["daily"][-1]["usd"], fw["usd_total"], places=9)
+
+    def test_a_pair_without_quotes_after_the_cut_is_not_entered(self):
+        fw = self.run_fw({"binance": lambda t: {"X": row(0.0003, nxt(t))} if t < CUT else {},
+                          "bybit": const(0.0001)})
+        p = self.one(fw)
+        self.assertFalse(p["entered"])
+        self.assertIsNone(fw["per_leg_usd"])
+        self.assertEqual(fw["usd_total"], 0.0)
+
+    def test_entered_without_any_exit_quote_counts_as_not_entered(self):
+        fw = self.run_fw({"binance": lambda t: {"X": row(0.0003, nxt(t), ask=None if t >= CUT else 100.01)},
+                          "bybit": const(0.0001)})
+        self.assertFalse(self.one(fw)["entered"])
+        self.assertIsNone(fw["per_leg_usd"])
+
+    def test_report_and_cli(self):
+        write_rounds(self.root, {"binance": const(0.0003), "bybit": const(0.0001)}, 144)
+        txt = fs.report_forward(fs.forward(fs.round_files(self.root), CUT * 10**6))
+        for s in ("## 1. Pasangan terpilih", "## 2. Hasil per pasangan", "## 3. Portofolio", "## 4. Per hari",
+                  "| X | binance / bybit |", "dikunci"):
+            self.assertIn(s, txt)
+        ok = subprocess.run([sys.executable, TOOL, "--report", self.root, "--forward-from", "2026-12-04T00:01Z",
+                             "--capital", "2000"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("## 3. Portofolio", ok.stdout)
+        self.assertIn("$2,000", ok.stdout)
+        late = subprocess.run([sys.executable, TOOL, "--report", self.root, "--forward-from", "2027-01-01"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(late.returncode, 0, late.stderr)
+        self.assertIn("belum ada data evaluasi", late.stdout)
+        for bad in (["--report", self.root, "--forward-from", "kemarin"],
+                    ["--report", self.root, "--forward-from", "2026-12-04", "--last-hours", "48"],
+                    ["--forward-from", "2026-12-04"], ["--report", self.root, "--forward-from", "2026-12-04",
+                                                       "--capital", "0"]):
+            r = subprocess.run([sys.executable, TOOL, *bad], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, bad)
