@@ -39,6 +39,7 @@ import spread_scanner as ss  # noqa: E402  (Fetcher)
 
 ST_MAINT, ST_SUSPENDED, ST_NO_DEPOSIT = 1, 2, 4
 SAMPLE_CAP = 1024
+CLUSTER_K = 5          # this many coins positive in one round and direction at once looks like a stale/odd quote, not a gap
 DIRS = {"A": "beli Indodax → jual Binance", "B": "beli Binance → jual Indodax"}
 _f, _pos = fs._f, fs._pos
 
@@ -65,7 +66,9 @@ def parse_indodax_pairs(j) -> dict:
 
 
 def parse_indodax(js, meta=None) -> dict:
-    """[/api/ticker_all] -> {BASE: [bid_idr, ask_idr, vol_idr, taker_fee_bps | None, status]} (IDR pairs only)."""
+    """[/api/ticker_all] -> {BASE: [bid_idr, ask_idr, vol_idr, taker_fee_bps | None, status, server_time_s | None]}
+    (IDR pairs only). server_time (recorded since 2026-12-09) is when Indodax last updated that ticker: the quote's age.
+    Older rows have 5 fields."""
     (j,) = fs._js(js, 1)
     tick = j.get("tickers") if isinstance(j, dict) else None
     out = {}
@@ -77,7 +80,7 @@ def parse_indodax(js, meta=None) -> dict:
         if not base or not bid or not ask or bid > ask:
             continue
         m = (meta or {}).get(base, {})
-        out[base] = [bid, ask, _pos(r.get("vol_idr")), m.get("taker"), m.get("status", 0)]
+        out[base] = [bid, ask, _pos(r.get("vol_idr")), m.get("taker"), m.get("status", 0), _pos(r.get("server_time"))]
     return out
 
 
@@ -105,21 +108,32 @@ def default_venues() -> list:
 
 
 # ── analysis ───────────────────────────────────────────────────────────────────────────────────────────────────────
-class _Sample:
-    """Uniform subsample of a long stream (every stride-th value; the stride doubles when the cap is reached)."""
+def _Sample() -> fs.Sample:
+    return fs.Sample(SAMPLE_CAP)
+
+
+class _Art:
+    """Stale-quote check per direction: positive coin-rounds, how many came with >= CLUSTER_K coins positive in the
+    same round, the Binance mid move since the previous round and the age of the Indodax quote, for positives."""
 
     def __init__(self):
-        self.xs, self.i, self.stride = [], 0, 1
+        self.pos = self.clustered = self.k_max = 0
+        self.mv, self.age = _Sample(), _Sample()
 
-    def add(self, x: float) -> None:
-        if self.i % self.stride == 0:
-            self.xs.append(x)
-            if len(self.xs) > SAMPLE_CAP:
-                self.xs, self.stride = self.xs[::2], self.stride * 2
-        self.i += 1
+    def round(self, hits: list, cluster_k: int) -> None:
+        k = len(hits)
+        self.k_max = max(self.k_max, k)
+        for mv, age in hits:
+            self.pos += 1
+            self.clustered += k >= cluster_k
+            if mv is not None:
+                self.mv.add(mv)
+            if age is not None:
+                self.age.add(age)
 
-    def q(self, p: float) -> Optional[float]:
-        return fs._q(self.xs, p)
+    def stats(self) -> dict:
+        return {"pos": self.pos, "clustered": self.clustered, "k_max": self.k_max, "mv_pos_p50": self.mv.q(0.5),
+                "age_pos_p50": self.age.q(0.5)}
 
 
 class _Dir:
@@ -162,10 +176,12 @@ def round_files(root: str, last_hours: Optional[float] = None) -> list:
 
 def analyse(files: list, since_ns: Optional[int] = None, bn_fee_bps: float = 10.0, idx_fee_bps: float = 30.0,
             min_net_bps: float = 0.0, min_rounds: int = 2, max_dev_bps: float = 1000.0, min_vol_usd: float = 50_000.0,
-            progress=None) -> dict:
+            progress=None, cluster_k: int = CLUSTER_K) -> dict:
     import json
     coins: dict = defaultdict(lambda: {"A": _Dir(), "B": _Dir(), "prem": _Sample(), "blocked_rounds": 0,
-                                       "identity_rounds": 0, "vol_usd": None, "fee": None, "seen": -2})
+                                       "identity_rounds": 0, "vol_usd": None, "fee": None, "seen": -2, "bn_mid": None})
+    art = {"A": _Art(), "B": _Art()}
+    mv_all, age_all = _Sample(), _Sample()
     vst: dict = defaultdict(lambda: {"ok": 0, "err": 0})
     first = last = None
     n = no_usdt = 0
@@ -194,10 +210,15 @@ def analyse(files: list, since_ns: Optional[int] = None, bn_fee_bps: float = 10.
             ub, ua = u[0], u[1]
             umid = (ub + ua) / 2
             usdt_fee = u[3] if u[3] is not None else idx_fee_bps
+            t1 = (v.get("indodax") or {}).get("t1")
+            hits = {"A": [], "B": []}
             for b, r in idx.items():
                 if b == "USDT" or b not in bn:
                     continue
                 c = coins[b]
+                bmid = (bn[b][0] + bn[b][1]) / 2
+                mv = abs(bmid / c["bn_mid"] - 1) * 1e4 if c["seen"] == n - 1 and c["bn_mid"] else None
+                c["bn_mid"] = bmid
                 if c["seen"] != n - 1:                       # missing from the previous round: an episode cannot span it
                     c["A"].brk(min_rounds), c["B"].brk(min_rounds)
                 c["seen"] = n
@@ -214,15 +235,26 @@ def analyse(files: list, since_ns: Optional[int] = None, bn_fee_bps: float = 10.
                 c["prem"].add(prem)
                 fc = r[3] if r[3] is not None else idx_fee_bps
                 fees = fc + bn_fee_bps + usdt_fee
-                c["A"].step(t, ((br[0] * ub) / r[1] - 1) * 1e4 - fees, min_net_bps, min_rounds)
-                c["B"].step(t, (r[0] / (br[1] * ua) - 1) * 1e4 - fees, min_net_bps, min_rounds)
+                age = t1 / 1e9 - r[5] if t1 and len(r) > 5 and r[5] else None
+                if mv is not None:
+                    mv_all.add(mv)
+                if age is not None:
+                    age_all.add(age)
+                for d, net in (("A", ((br[0] * ub) / r[1] - 1) * 1e4 - fees), ("B", (r[0] / (br[1] * ua) - 1) * 1e4 - fees)):
+                    c[d].step(t, net, min_net_bps, min_rounds)
+                    if net >= min_net_bps:
+                        hits[d].append((mv, age))
                 c["vol_usd"] = r[2] / umid if r[2] else None
                 c["fee"] = fc
+            for d in ("A", "B"):
+                art[d].round(hits[d], cluster_k)
             if progress and n % 20000 == 0:
                 progress(f"… {n:,} rounds, until {md.utc(t)}")
     days = (last - first) / 86_400e9 if first is not None and last > first else 0.0
     res = {"first_ns": first, "last_ns": last, "rounds": n, "no_usdt_rounds": no_usdt, "venues": dict(vst),
            "usdt_fee": usdt_fee, "coins": {}, "ranked": [],
+           "artifact": {"A": art["A"].stats(), "B": art["B"].stats(), "cluster_k": cluster_k,
+                        "mv_all_p50": mv_all.q(0.5), "age_all_p50": age_all.q(0.5)},
            "params": dict(bn_fee_bps=bn_fee_bps, idx_fee_bps=idx_fee_bps, min_net_bps=min_net_bps, min_rounds=min_rounds,
                           max_dev_bps=max_dev_bps, min_vol_usd=min_vol_usd)}
     for b, c in coins.items():
@@ -269,6 +301,21 @@ def report(a: dict, top: int = 30) -> str:
                    f"{_n(a['coins'][b]['vol_usd'], '{:,.0f}')} |")
     if not a["ranked"]:
         out.append("| (tidak ada koin dengan net positif) | | | | | | | | | |")
+    A = a["artifact"]
+    out += ["", "## 2b. Uji artefak (kutipan basi?)", "",
+            f"Koin-round dengan net > {P['min_net_bps']:g} bps, semua koin (tanpa batas volume). Gerak Binance = |mid "
+            f"sekarang / mid round sebelumnya − 1|; umur kutipan = waktu ambil − server_time ticker Indodax. Semua "
+            f"koin-round: gerak p50 {_n(A['mv_all_p50'])} bps, umur p50 {_n(A['age_all_p50'], '{:.0f}')} s.", "",
+            f"| Arah | Koin-round positif | Di round dengan ≥ {A['cluster_k']} koin positif | Maks koin positif per round "
+            "| Gerak Binance p50 positif (bps) | Umur kutipan Indodax p50 positif (s) |", "|---|---|---|---|---|---|"]
+    for d in ("A", "B"):
+        x = A[d]
+        sh = f" ({100 * x['clustered'] / x['pos']:.0f} %)" if x["pos"] else ""
+        out.append(f"| {DIRS[d]} | {x['pos']:,} | {x['clustered']:,}{sh} | {x['k_max']:,} | {_n(x['mv_pos_p50'])} | "
+                   f"{_n(x['age_pos_p50'], '{:.0f}')} |")
+    out += ["", "Bila sebagian besar positif datang serentak di banyak koin, bersama gerak Binance jauh di atas biasanya "
+            "atau kutipan Indodax yang tua, itu kutipan basi (harga Indodax belum ikut gerak), bukan peluang yang bisa "
+            "dieksekusi. Umur kosong = round direkam sebelum 2026-12-09 (belum ada server_time)."]
     out += ["", "## 3. Premi harga lokal vs Binance (mid, bps, sebelum fee; positif = lebih mahal di Indodax)", "",
             "| Koin | p10 | p50 | p90 | Round diblokir (maintenance/suspend/deposit ditutup) | Round identitas (beda token?) |",
             "|---|---|---|---|---|---|"]
