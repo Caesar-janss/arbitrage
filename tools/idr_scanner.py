@@ -39,6 +39,11 @@ import spread_scanner as ss  # noqa: E402  (Fetcher)
 
 ST_MAINT, ST_SUSPENDED, ST_NO_DEPOSIT = 1, 2, 4
 SAMPLE_CAP = 1024
+# Depth (2026-12-11): how many dollars a positive round could take. Pairs: the liquid coins plus the two with the most
+# positive rounds after taxes (STRK, APE) and the shared USDT/IDR book. 8 calls per round: 48/min at 10 s, plus ticker_all
+# 6/min, inside Indodax's 180 public requests per minute even at the 5 s minimum interval.
+DEPTH_COINS = ("BTC", "USDT", "ETH", "SOL", "XRP", "DOGE", "STRK", "APE")
+DEPTH_LEVELS = 20
 CLUSTER_K = 5          # this many coins positive in one round and direction at once looks like a stale/odd quote, not a gap
 DIRS = {"A": "beli Indodax → jual Binance", "B": "beli Binance → jual Indodax"}
 _f, _pos = fs._f, fs._pos
@@ -85,6 +90,62 @@ def parse_indodax(js, meta=None) -> dict:
     return out
 
 
+def _levels(rows) -> list:
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, (list, tuple)) and len(r) >= 2:
+            p, a = _pos(r[0]), _pos(r[1])
+            if p and a:
+                out.append([p, a])
+        if len(out) >= DEPTH_LEVELS:
+            break
+    return out
+
+
+def make_depth_parser(coins: tuple) -> Callable:
+    """[/api/depth/{coin}idr ...] in `coins` order -> {COIN: {"b": [[price_idr, amount], ...], "a": [...]}} (top
+    DEPTH_LEVELS each side). Official docs: {"buy": [[price, "amount"], ...], "sell": [...]}."""
+    def parse(js, meta=None) -> dict:
+        out = {}
+        for coin, j in zip(coins, fs._js(js, len(coins))):
+            if not isinstance(j, dict):
+                continue
+            b, a = _levels(j.get("buy")), _levels(j.get("sell"))
+            if b or a:
+                out[coin] = {"b": b, "a": a}
+        return out
+    return parse
+
+
+def capacity_b(bids: list, usdt_asks: list, bn_ask: float, bn_qty: Optional[float], f_idx: float, f_usdt: float,
+               f_bn: float, t_idx: float = 0.0, t_bn: float = 0.0) -> tuple:
+    """Direction B on the books: sell the coin into Indodax bids, buy USDT from the Indodax USDT/IDR asks with the
+    rupiah, buy the coin back on Binance at its ask (size capped at the Binance top-of-book quantity). Walks both
+    Indodax books together and stops at the first chunk whose marginal gain is <= 0. Fees and taxes in bps.
+    Returns (coin quantity, notional in USDT at the Binance ask, gain in USDT)."""
+    keep, ukeep = 1 - (f_idx + t_idx) / 1e4, 1 - f_usdt / 1e4
+    cost = bn_ask * (1 + (f_bn + t_bn) / 1e4)
+    lv = sorted(([float(p), float(a)] for p, a in bids), key=lambda x: -x[0])
+    us = sorted(([float(p), float(a)] for p, a in usdt_asks), key=lambda x: x[0])
+    cap = bn_qty if bn_qty else float("inf")
+    q = usd = gain = 0.0
+    i = j = 0
+    while i < len(lv) and j < len(us) and q < cap:
+        p, P = lv[i][0], us[j][0]
+        m = p * keep / P * ukeep - cost
+        if m <= 0:
+            break
+        x = min(lv[i][1], us[j][1] * P / (p * keep), cap - q)
+        q, usd, gain = q + x, usd + x * bn_ask, gain + x * m
+        lv[i][1] -= x
+        us[j][1] -= x * p * keep / P
+        if lv[i][1] <= 1e-12:
+            i += 1
+        if us[j][1] <= 1e-9:
+            j += 1
+    return q, usd, gain
+
+
 def parse_binance_spot(js, meta=None) -> dict:
     """[/api/v3/ticker/bookTicker] -> {BASE: [bid, ask, bid_qty, ask_qty]} for USDT pairs, plus a USDT = 1 anchor
     (only when something parsed: a failed request must stay a failure)."""
@@ -105,7 +166,9 @@ def parse_binance_spot(js, meta=None) -> dict:
 
 def default_venues() -> list:
     return [fs.PerpVenue("indodax", "indodax.com", ("/api/ticker_all",), parse_indodax, "/api/pairs", parse_indodax_pairs),
-            fs.PerpVenue("binance", "api.binance.com", ("/api/v3/ticker/bookTicker",), parse_binance_spot)]
+            fs.PerpVenue("binance", "api.binance.com", ("/api/v3/ticker/bookTicker",), parse_binance_spot),
+            fs.PerpVenue("indodax_depth", "indodax.com", tuple(f"/api/depth/{c.lower()}idr" for c in DEPTH_COINS),
+                         make_depth_parser(DEPTH_COINS))]
 
 
 # ── analysis ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -175,14 +238,39 @@ class _Dir:
                 "dur_s_p50": self.durs.q(0.5)}
 
 
+def _capacity_result(cap: dict, close, first, last, t_idx: float, t_bn: float) -> dict:
+    days = (last - first) / 86_400e9 if first is not None and last > first else 0.0
+    coins = {}
+    for b, st in cap.items():
+        close(st)
+        coins[b] = {"events": st["events"], "usd_total": st["total"], "usd_best": st["best"],
+                    "notional_best": st["best_usd"], "usd_p50": fs._q(st["sizes"], 0.5)}
+    total = sum(c["usd_total"] for c in coins.values())
+    return {"coins": coins, "days": days, "usd_total": total, "usd_per_day": total / days if days else None,
+            "tax_idx_bps": t_idx, "tax_bn_bps": t_bn}
+
+
 def round_files(root: str, last_hours: Optional[float] = None) -> list:
     return fs.round_files(root, last_hours)
 
 
 def analyse(files: list, since_ns: Optional[int] = None, bn_fee_bps: float = 10.0, idx_fee_bps: float = 30.0,
             min_net_bps: float = 0.0, min_rounds: int = 2, max_dev_bps: float = 1000.0, min_vol_usd: float = 50_000.0,
-            progress=None, cluster_k: int = CLUSTER_K) -> dict:
+            progress=None, cluster_k: int = CLUSTER_K, tax_idx_bps: float = 0.0, tax_bn_bps: float = 0.0) -> dict:
     import json
+    cap: dict = {}                                          # coin -> capacity events (direction B, from depth)
+    dep_first = dep_last = None
+
+    def close(st):
+        if st["cur"] is not None:
+            g, usd = st["cur"]
+            st["events"] += 1
+            st["total"] += g
+            st["sizes"].append(g)
+            if g > st["best"]:
+                st["best"], st["best_usd"] = g, usd
+            st["cur"] = None
+
     coins: dict = defaultdict(lambda: {"A": _Dir(), "B": _Dir(), "prem": _Sample(), "blocked_rounds": 0,
                                        "identity_rounds": 0, "vol_usd": None, "fee": None, "seen": -2, "bn_mid": None})
     art = {"A": _Art(), "B": _Art()}
@@ -244,7 +332,7 @@ def analyse(files: list, since_ns: Optional[int] = None, bn_fee_bps: float = 10.
                     continue
                 c["prem"].add(prem)
                 fc = r[3] if r[3] is not None else idx_fee_bps
-                fees = fc + bn_fee_bps + usdt_fee
+                fees = fc + bn_fee_bps + usdt_fee + tax_idx_bps + tax_bn_bps
                 age = t1 / 1e9 - r[5] if t1 and len(r) > 5 and r[5] else None
                 if mv is not None:
                     mv_all.add(mv)
@@ -258,15 +346,37 @@ def analyse(files: list, since_ns: Optional[int] = None, bn_fee_bps: float = 10.
                 c["fee"] = fc
             for d in ("A", "B"):
                 art[d].round(hits[d], cluster_k, umv)
+            dep = (v.get("indodax_depth") or {}).get("q")
+            if dep and dep.get("USDT"):
+                dep_first = t if dep_first is None else dep_first
+                dep_last = t
+                for b, dd in dep.items():
+                    r = idx.get(b)
+                    if b == "USDT" or b not in bn or not r or r[4]:
+                        continue
+                    br = bn[b]
+                    fc = r[3] if r[3] is not None else idx_fee_bps
+                    g = capacity_b(dd["b"], dep["USDT"]["a"], br[1], br[3] if len(br) > 3 else None, fc, usdt_fee,
+                                   bn_fee_bps, tax_idx_bps, tax_bn_bps)
+                    st = cap.setdefault(b, {"events": 0, "total": 0.0, "best": 0.0, "best_usd": 0.0, "cur": None,
+                                            "last_n": -2, "sizes": []})
+                    if g[2] > 0:
+                        if st["last_n"] != n - 1:
+                            close(st)
+                        if st["cur"] is None or g[2] > st["cur"][0]:
+                            st["cur"] = [g[2], g[1]]
+                        st["last_n"] = n                    # a losing round leaves last_n: the next win starts anew
             if progress and n % 20000 == 0:
                 progress(f"… {n:,} rounds, until {md.utc(t)}")
     days = (last - first) / 86_400e9 if first is not None and last > first else 0.0
     res = {"first_ns": first, "last_ns": last, "rounds": n, "no_usdt_rounds": no_usdt, "venues": dict(vst),
            "usdt_fee": usdt_fee, "coins": {}, "ranked": [],
+           "capacity": _capacity_result(cap, close, dep_first, dep_last, tax_idx_bps, tax_bn_bps),
            "artifact": {"A": art["A"].stats(), "B": art["B"].stats(), "cluster_k": cluster_k,
                         "mv_all_p50": mv_all.q(0.5), "umv_all_p50": umv_all.q(0.5), "age_all_p50": age_all.q(0.5)},
            "params": dict(bn_fee_bps=bn_fee_bps, idx_fee_bps=idx_fee_bps, min_net_bps=min_net_bps, min_rounds=min_rounds,
-                          max_dev_bps=max_dev_bps, min_vol_usd=min_vol_usd)}
+                          max_dev_bps=max_dev_bps, min_vol_usd=min_vol_usd, tax_idx_bps=tax_idx_bps,
+                          tax_bn_bps=tax_bn_bps)}
     for b, c in coins.items():
         c["A"].brk(min_rounds), c["B"].brk(min_rounds)
         res["coins"][b] = {"A": c["A"].stats(days), "B": c["B"].stats(days), "prem_p10": c["prem"].q(0.1),
@@ -286,6 +396,32 @@ def _n(x, fmt="{:.1f}") -> str:
     return "–" if x is None else fmt.format(x)
 
 
+def _report_capacity(c: dict) -> list:
+    out = ["", "## 2c. Kapasitas arah beli Binance → jual Indodax (dari kedalaman order book Indodax)", ""]
+    if not c["coins"]:
+        return out + ["Di jendela ini belum ada data kedalaman (direkam sejak versi 2026-12-11, setelah restart "
+                      "idr-scanner)."]
+    out += [f"Data kedalaman {24 * c['days']:.1f} jam untuk {', '.join(DEPTH_COINS)}. Pajak dimodelkan: Indodax "
+            f"{c['tax_idx_bps']:g} bps (PPh 22 final atas penjualan koin di exchange dalam negeri), Binance "
+            f"{c['tax_bn_bps']:g} bps (tukar USDT ke koin di exchange luar negeri; berlaku atau tidaknya perlu "
+            "dikonfirmasi konsultan pajak).", "",
+            "| Koin | Kejadian | Kejadian/hari | Untung per kejadian p50 ($) | Kejadian terbesar ($) | Notional kejadian "
+            "terbesar ($) | Total ($) |", "|---|---|---|---|---|---|---|"]
+    per_day = (lambda k: k / c["days"]) if c["days"] else (lambda k: 0.0)
+    for b, x in sorted(c["coins"].items(), key=lambda kv: -kv[1]["usd_total"]):
+        out.append(f"| {b} | {x['events']:,} | {per_day(x['events']):.1f} | {_n(x['usd_p50'], '{:,.2f}')} | "
+                   f"{x['usd_best']:,.2f} | {x['notional_best']:,.0f} | {x['usd_total']:,.2f} |")
+    out += ["", f"**Total: ${c['usd_total']:,.2f}" + (f" = ${c['usd_per_day']:,.2f}/hari**" if c["usd_per_day"] is not None
+                                                     else "**"), "",
+            "Cara hitung: tiap round, jual koin ke bid Indodax, beli USDT dari ask USDT/IDR Indodax, beli koin kembali di "
+            "ask Binance (dibatasi jumlah di level teratas Binance); berhenti di potongan pertama yang marginnya ≤ 0. Satu "
+            "kejadian = round positif berturut-turut, dihitung SEKALI pada round terbaiknya (likuiditas yang sama tidak "
+            "dihitung berulang, pelajaran B-14). Batas: buku USDT/IDR dipakai bersama semua koin tetapi dihitung per koin "
+            "(lebih besar dari kenyataan bila beberapa koin positif serentak); kutipan tiap 10 s; biaya dan waktu transfer "
+            "untuk menyeimbangkan inventori belum masuk; arah sebaliknya tidak diukur."]
+    return out
+
+
 def report(a: dict, top: int = 30) -> str:
     P = a["params"]
     if a["first_ns"] is None:
@@ -295,7 +431,8 @@ def report(a: dict, top: int = 30) -> str:
     out = ["# Indodax (IDR) vs Binance spot — jalur 3", "",
            f"{md.utc(a['first_ns'])} → {md.utc(a['last_ns'])} ({hours:.1f} jam, {a['rounds']:,} round). Tiga leg taker: koin "
            f"di Indodax (fee per pasangan dari /api/pairs, default {P['idx_fee_bps']:g} bps), Binance spot "
-           f"{P['bn_fee_bps']:g} bps (asumsi tier dasar), USDT/IDR di Indodax {_n(a['usdt_fee'], '{:g}')} bps.", "",
+           f"{P['bn_fee_bps']:g} bps (asumsi tier dasar), USDT/IDR di Indodax {_n(a['usdt_fee'], '{:g}')} bps. Pajak "
+           f"dimodelkan: Indodax {P['tax_idx_bps']:g} bps, Binance {P['tax_bn_bps']:g} bps (lihat §2c).", "",
            "## 1. Data", ""]
     for v, s in sorted(a["venues"].items()):
         out.append(f"- {v}: {s['ok']:,} round ok, {s['err']:,} gagal.")
@@ -312,6 +449,7 @@ def report(a: dict, top: int = 30) -> str:
     if not a["ranked"]:
         out.append("| (tidak ada koin dengan net positif) | | | | | | | | | |")
     A = a["artifact"]
+    out += _report_capacity(a["capacity"])
     out += ["", "## 2b. Uji artefak (kutipan basi?)", "",
             f"Koin-round dengan net > {P['min_net_bps']:g} bps, semua koin (tanpa batas volume). Gerak = |mid sekarang / "
             f"mid round sebelumnya − 1|, untuk koin di Binance dan untuk buku USDT/IDR Indodax (dipakai semua koin). Umur "
@@ -352,6 +490,11 @@ def probe(venues: list, fetcher, log: Callable[[str], None] = print) -> int:
             log(f"FAIL {v.name:8s} {s['err']}")
             continue
         q = s["q"]
+        if v.name == "indodax_depth":
+            log(f"OK   {v.name:14s} {len(q):4d} pairs in {(s['t1'] - s['t0']) / 1e6:5.0f} ms | " + "; ".join(
+                f"{b} bid {q[b]['b'][0][0] if q[b]['b'] else '–'} ask {q[b]['a'][0][0] if q[b]['a'] else '–'} "
+                f"({len(q[b]['b'])}/{len(q[b]['a'])} levels)" for b in ("BTC", "USDT") if b in q))
+            continue
         sample = "; ".join(f"{b} {q[b]}" for b in ("BTC", "ETH", "USDT") if b in q)
         extra = ""
         if v.name == "indodax":
@@ -377,12 +520,16 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--min-rounds", type=int, default=2)
     ap.add_argument("--min-vol-usd", type=float, default=50_000.0)
     ap.add_argument("--top", type=int, default=30)
+    ap.add_argument("--tax-idx-bps", type=float, default=0.0, help="tax on selling a coin on Indodax (PPh 22: 21)")
+    ap.add_argument("--tax-bn-bps", type=float, default=0.0,
+                    help="tax on swapping USDT for a coin on Binance, if it applies (foreign platform: 100)")
     a = ap.parse_args(argv)
     if a.report:
         if a.last_hours is not None and a.last_hours <= 0:
             ap.error("--last-hours must be > 0")
         print(report(analyse(round_files(a.report, a.last_hours), bn_fee_bps=a.bn_fee_bps, idx_fee_bps=a.idx_fee_bps,
-                             min_rounds=a.min_rounds, min_vol_usd=a.min_vol_usd,
+                             min_rounds=a.min_rounds, min_vol_usd=a.min_vol_usd, tax_idx_bps=a.tax_idx_bps,
+                             tax_bn_bps=a.tax_bn_bps,
                              progress=lambda m: print(m, file=sys.stderr, flush=True)), a.top))
         return 0
     if a.interval < 5:
@@ -396,7 +543,8 @@ def main(argv: Optional[list] = None) -> int:
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    print(f"scanning indodax, binance every {a.interval:g} s into {os.path.abspath(a.out)}", flush=True)
+    print(f"scanning {', '.join(v.name for v in venues)} every {a.interval:g} s into {os.path.abspath(a.out)}",
+          flush=True)
     return fs.scan(venues, a.out, stop, fetcher, interval=a.interval, hours=a.hours, min_free_gb=a.min_free_gb,
                    log=lambda m: print(m, flush=True), kind="idr")
 

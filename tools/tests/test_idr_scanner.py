@@ -83,10 +83,13 @@ def bn_row(bid, ask):
 
 def write(root, rounds):
     w = md.HourlyWriter(root, "rounds", flush_s=0)
-    for t_ms, idx, bn in rounds:
+    for rr in rounds:
+        t_ms, idx, bn = rr[:3]
         v = {"indodax": {"t0": t_ms * 10**6, "t1": t_ms * 10**6, "q": idx} if idx is not None else
              {"t0": t_ms * 10**6, "t1": t_ms * 10**6, "err": "down"},
              "binance": {"t0": t_ms * 10**6, "t1": t_ms * 10**6, "q": {**bn, "USDT": [1.0, 1.0, None, None]}}}
+        if len(rr) > 3 and rr[3] is not None:                                  # Indodax depth (recorded since 2026-12-11)
+            v["indodax_depth"] = {"t0": t_ms * 10**6, "t1": t_ms * 10**6, "q": rr[3]}
         w.write(t_ms * 10**6, json.dumps({"t": t_ms * 10**6, "v": v}))
     w.close()
 
@@ -308,3 +311,135 @@ class ReportTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── depth: how many dollars a positive round could actually take (direction B), with taxes as parameters ───────────
+def margin_b(p_idr, p_usdt, bn_ask, f_idx=30.0, f_usdt=20.0, f_bn=10.0, t_idx=0.0, t_bn=0.0):
+    """USDT gained per coin: sell 1 coin on Indodax at p_idr, buy USDT at p_usdt, buy the coin back on Binance."""
+    return p_idr * (1 - (f_idx + t_idx) / 1e4) / p_usdt * (1 - f_usdt / 1e4) - bn_ask * (1 + (f_bn + t_bn) / 1e4)
+
+
+BIDS = [[1_030_000, "0.5"], [1_020_000, "1.0"], [1_000_000, "5.0"]]
+
+
+class DepthParserTest(unittest.TestCase):
+    def test_depth_rows_per_pair(self):
+        parse = ix.make_depth_parser(("BTC", "USDT"))
+        q = parse([{"buy": [[1_000_000, "0.5"], [0, "3"], [999_000, "1"], ["bad"], [998_000, "0"]],
+                    "sell": [[1_001_000, "0.25"]]},
+                   {"buy": [[16490, "1000.0"]], "sell": [[16510, "2500"]]}], None)
+        self.assertEqual(q["BTC"], {"b": [[1_000_000.0, 0.5], [999_000.0, 1.0]], "a": [[1_001_000.0, 0.25]]})
+        self.assertEqual(q["USDT"]["a"], [[16510.0, 2500.0]])
+        self.assertEqual(parse([{"error": "x"}, {"buy": [], "sell": []}], None), {})
+
+    def test_depth_is_cut_to_the_top_levels(self):
+        q = ix.make_depth_parser(("BTC",))([{"buy": [[1000 - i, "1"] for i in range(50)], "sell": []}], None)
+        self.assertEqual(len(q["BTC"]["b"]), ix.DEPTH_LEVELS)
+
+    def test_depth_venue_stays_inside_the_rate_limit(self):
+        v = {x.name: x for x in ix.default_venues()}["indodax_depth"]
+        self.assertEqual(v.paths[:2], ("/api/depth/btcidr", "/api/depth/usdtidr"))
+        self.assertEqual(len(v.paths), len(ix.DEPTH_COINS))
+        self.assertLessEqual((len(v.paths) + 1) * 60 / 5, 180)                 # even at the 5 s minimum interval
+
+
+class CapacityTest(unittest.TestCase):
+    def test_walks_the_books_until_the_marginal_coin_loses(self):
+        q, usd, gain = ix.capacity_b(BIDS, [[16_510, 1000.0], [16_610, 1000.0]], 61.01, 10.0, 30.0, 20.0, 10.0)
+        self.assertAlmostEqual(q, 1.5, places=9)                               # the 1,000,000 level loses
+        self.assertAlmostEqual(usd, 1.5 * 61.01, places=9)
+        self.assertAlmostEqual(gain, 0.5 * margin_b(1_030_000, 16_510, 61.01) + 1.0 * margin_b(1_020_000, 16_510, 61.01),
+                               places=9)
+
+    def test_the_usdt_book_is_walked_across_levels(self):
+        q, usd, gain = ix.capacity_b(BIDS, [[16_510, 40.0], [16_610, 1000.0]], 61.01, 10.0, 30.0, 20.0, 10.0)
+        net_idr = 1 - 30.0 / 1e4
+        x1 = (40.0 * 16_510 - 0.5 * 1_030_000 * net_idr) / (1_020_000 * net_idr)   # coin the rest of level 1 USDT buys
+        exp = (0.5 * margin_b(1_030_000, 16_510, 61.01) + x1 * margin_b(1_020_000, 16_510, 61.01)
+               + (1.0 - x1) * margin_b(1_020_000, 16_610, 61.01))
+        self.assertGreater(margin_b(1_020_000, 16_610, 61.01), 0)
+        self.assertAlmostEqual(q, 1.5, places=9)
+        self.assertAlmostEqual(gain, exp, places=9)
+
+    def test_binance_top_of_book_caps_the_size(self):
+        q, _, gain = ix.capacity_b(BIDS, [[16_510, 1000.0]], 61.01, 0.7, 30.0, 20.0, 10.0)
+        self.assertAlmostEqual(q, 0.7, places=9)
+        self.assertAlmostEqual(gain, 0.5 * margin_b(1_030_000, 16_510, 61.01) + 0.2 * margin_b(1_020_000, 16_510, 61.01),
+                               places=9)
+
+    def test_taxes_shrink_the_size(self):
+        q, _, gain = ix.capacity_b(BIDS, [[16_510, 1000.0]], 61.01, 10.0, 30.0, 20.0, 10.0, 21.0, 100.0)
+        self.assertAlmostEqual(q, 0.5, places=9)
+        self.assertAlmostEqual(gain, 0.5 * margin_b(1_030_000, 16_510, 61.01, t_idx=21.0, t_bn=100.0), places=9)
+
+    def test_nothing_to_take(self):
+        self.assertEqual(ix.capacity_b([[1_000_000, "1"]], [[16_510, 1000.0]], 61.01, 10.0, 30.0, 20.0, 10.0),
+                         (0.0, 0.0, 0.0))
+        self.assertEqual(ix.capacity_b(BIDS, [], 61.01, 10.0, 30.0, 20.0, 10.0), (0.0, 0.0, 0.0))
+
+
+class CapacityAnalysisTest(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def build(self, **kw):
+        rs = []
+        top = {1: 1_022_000, 2: 1_040_000, 3: 1_022_000, 6: 1_024_000, 7: 1_022_000}   # with 21 + 100 bps only 2 pays
+        for i in range(9):
+            b0 = top.get(i, 1_000_000)
+            dep = {"BTC": {"b": [[float(b0), 0.5]], "a": [[1_040_000.0, 1.0]]},
+                   "USDT": {"b": [[16_490.0, 5000.0]], "a": [[16_510.0, 5000.0]]}}
+            rs.append((T0 + i * 10_000, {"BTC": idx_row(float(b0), 1_040_000.0), "USDT": USDT},
+                       {"BTC": [61.0, 61.01, 10.0, 10.0]}, dep if i != 4 else None))
+        write(self.root, rs)
+        return ix.analyse(ix.round_files(self.root), **kw)
+
+    def test_each_event_counts_once_at_its_best_round(self):
+        c = self.build()["capacity"]
+        b = c["coins"]["BTC"]
+        self.assertEqual(b["events"], 2)                                       # rounds 1-3 and 6-7
+        self.assertAlmostEqual(b["usd_best"], 0.5 * margin_b(1_040_000, 16_510, 61.01), places=9)
+        exp_total = 0.5 * margin_b(1_040_000, 16_510, 61.01) + 0.5 * margin_b(1_024_000, 16_510, 61.01)
+        self.assertAlmostEqual(b["usd_total"], exp_total, places=9)
+        self.assertAlmostEqual(c["days"], 80 / 86_400, places=12)               # depth from round 0 to round 8
+        self.assertAlmostEqual(c["usd_per_day"], exp_total / (80 / 86_400), places=6)
+
+    def test_taxes_apply_to_nets_and_capacity(self):
+        a0 = self.build()                                                      # write once, analyse twice
+        a1 = ix.analyse(ix.round_files(self.root), tax_idx_bps=21.0, tax_bn_bps=100.0)
+        self.assertAlmostEqual(a0["coins"]["BTC"]["B"]["net_max"] - a1["coins"]["BTC"]["B"]["net_max"], 121.0, places=6)
+        self.assertEqual(a1["capacity"]["coins"]["BTC"]["events"], 1)          # only the 1,040,000 round survives
+        txt = ix.report(a1)
+        self.assertIn("## 2c. Kapasitas", txt)
+        self.assertIn("pajak", txt)
+        self.assertIn("| BTC | 1 |", txt)
+
+    def test_rounds_without_the_usdt_book_or_with_a_blocked_coin_do_not_count(self):
+        dep = {"BTC": {"b": [[1_040_000.0, 0.5]], "a": [[1_045_000.0, 1.0]]},
+               "USDT": {"b": [[16_490.0, 5000.0]], "a": [[16_510.0, 5000.0]]}}
+        no_usdt = {"BTC": dep["BTC"]}
+        rs = [(T0, {"BTC": idx_row(1_040_000.0, 1_045_000.0), "USDT": USDT}, {"BTC": [61.0, 61.01, 10.0, 10.0]}, no_usdt),
+              (T0 + 10_000, {"BTC": idx_row(1_040_000.0, 1_045_000.0, status=1), "USDT": USDT},
+               {"BTC": [61.0, 61.01, 10.0, 10.0]}, dep)]
+        write(self.root, rs)
+        c = ix.analyse(ix.round_files(self.root))["capacity"]
+        self.assertEqual(c["coins"], {})
+
+    def test_no_depth_recorded(self):
+        write(self.root, rounds(5, lambda i: idx_row(980_000.0, 980_500.0), lambda i: bn_row(61.0, 61.01)))
+        a = ix.analyse(ix.round_files(self.root))
+        self.assertEqual(a["capacity"]["coins"], {})
+        self.assertIn("belum ada data kedalaman", ix.report(a))
+
+    def test_cli_tax_flags(self):
+        self.build()
+        r = subprocess.run([sys.executable, TOOL, "--report", self.root, "--tax-idx-bps", "21", "--tax-bn-bps", "100"],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("## 2c. Kapasitas", r.stdout)
+        self.assertIn("Pajak dimodelkan: Indodax 21 bps", r.stdout)
+        self.assertIn("Binance 100 bps", r.stdout)
+
