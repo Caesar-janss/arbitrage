@@ -67,6 +67,8 @@ BASIS_CAP = 512                       # basis samples kept per coin x venue pair
 FWD_RULE = dict(min_turnover=10e6, min_consistent=0.70, max_basis_width_bps=60.0, top=10, one_per_coin=True,
                 min_settles=2, max_dev_bps=500.0)
 R_RATE, R_NEXT, R_INT, R_MARK, R_INDEX, R_BID, R_ASK, R_TURN = range(8)
+SAME_ASSET_TOL = 0.02  # two contracts on one venue mapping to one name are the same token if marks agree this closely
+FLAP_MIN = 3           # label moved backwards this often: the venue served two contracts under one name (B-19)
 _MULT = re.compile(r"^(1000000|100000|10000|1000|1M)([A-Z].*)$")
 
 
@@ -104,6 +106,31 @@ def _row(rate, next_ms, int_h, mark, index, bid, ask, turn, mult) -> Optional[li
     return [rate, int(next_ms), _pos(int_h) or DEFAULT_INTERVAL_H, *px, _pos(turn)]
 
 
+class _Rows(dict):
+    """Rows by name for one venue (B-19). Two symbols that map to the same name (Binance: CAT stock perpetual and the
+    1000CAT token) are kept only when their per-token mark prices agree (one token, two multipliers: the more liquid
+    contract stays); otherwise the name is dropped, because which one a round showed would depend on response order."""
+
+    def __init__(self):
+        super().__init__()
+        self.bad: set = set()
+
+    def put(self, base: str, row: list) -> None:
+        if base in self.bad:
+            return
+        old = self.get(base)
+        if old is None:
+            self[base] = row
+            return
+        ma, mb = old[R_MARK], row[R_MARK]
+        if ma and mb and abs(ma / mb - 1) <= SAME_ASSET_TOL:
+            if (row[R_TURN] or 0) > (old[R_TURN] or 0):
+                self[base] = row
+        else:
+            del self[base]
+            self.bad.add(base)
+
+
 def _items(j, *keys) -> list:
     for k in keys:
         j = j.get(k) if isinstance(j, dict) else None
@@ -131,7 +158,7 @@ def parse_binance(js, meta=None) -> dict:
     prem, book, t24 = _js(js, 3)
     bk = {r.get("symbol"): r for r in (book if isinstance(book, list) else []) if isinstance(r, dict)}
     tv = {r.get("symbol"): r.get("quoteVolume") for r in (t24 if isinstance(t24, list) else []) if isinstance(r, dict)}
-    out = {}
+    out = _Rows()
     for r in prem if isinstance(prem, list) else []:
         if not isinstance(r, dict):
             continue
@@ -143,8 +170,8 @@ def parse_binance(js, meta=None) -> dict:
         row = _row(r.get("lastFundingRate"), r.get("nextFundingTime"), (meta or {}).get(sym), r.get("markPrice"),
                    r.get("indexPrice"), b.get("bidPrice"), b.get("askPrice"), tv.get(sym), nb[1])
         if row:
-            out[nb[0]] = row
-    return out
+            out.put(nb[0], row)
+    return dict(out)
 
 
 def parse_bitget(js, meta=None) -> dict:
@@ -152,7 +179,7 @@ def parse_bitget(js, meta=None) -> dict:
     interval and next settlement come from current-fund-rate; a symbol without it is skipped (no settlement time)."""
     tick, fund = _js(js, 2)
     fr = {r.get("symbol"): r for r in _items(fund, "data") if isinstance(r, dict)}
-    out = {}
+    out = _Rows()
     for r in _items(tick, "data"):
         if not isinstance(r, dict):
             continue
@@ -164,14 +191,14 @@ def parse_bitget(js, meta=None) -> dict:
         row = _row(rate, f.get("nextUpdate"), f.get("fundingRateInterval"), r.get("markPrice"), r.get("indexPrice"),
                    r.get("bid1Price"), r.get("ask1Price"), r.get("turnover24h"), nb[1])
         if row:
-            out[nb[0]] = row
-    return out
+            out.put(nb[0], row)
+    return dict(out)
 
 
 def parse_bybit(js, meta=None) -> dict:
     """[/v5/market/tickers?category=linear]: USDT perpetuals only (USDC "PERP" and dated futures dropped)."""
     (tick,) = _js(js, 1)
-    out = {}
+    out = _Rows()
     for r in _items(tick, "result", "list"):
         if not isinstance(r, dict):
             continue
@@ -181,8 +208,8 @@ def parse_bybit(js, meta=None) -> dict:
         row = _row(r.get("fundingRate"), r.get("nextFundingTime"), r.get("fundingIntervalHour"), r.get("markPrice"),
                    r.get("indexPrice"), r.get("bid1Price"), r.get("ask1Price"), r.get("turnover24h"), nb[1])
         if row:
-            out[nb[0]] = row
-    return out
+            out.put(nb[0], row)
+    return dict(out)
 
 
 def parse_okx(js, meta=None) -> dict:
@@ -194,7 +221,7 @@ def parse_okx(js, meta=None) -> dict:
     fund, tick, mark = _js(js, 3)
     tk = {r.get("instId"): r for r in _items(tick, "data") if isinstance(r, dict)}
     mk = {r.get("instId"): r.get("markPx") for r in _items(mark, "data") if isinstance(r, dict)}
-    out = {}
+    out = _Rows()
     for r in _items(fund, "data"):
         if not isinstance(r, dict):
             continue
@@ -211,8 +238,8 @@ def parse_okx(js, meta=None) -> dict:
         row = _row(r.get("fundingRate"), T, int_h, mk.get(inst), None, t.get("bidPx"), t.get("askPx"),
                    vol * last if vol and last else None, nb[1])
         if row:
-            out[nb[0]] = row
-    return out
+            out.put(nb[0], row)
+    return dict(out)
 
 
 @dataclass
@@ -356,12 +383,19 @@ class Track:
         self.missed = 0
         self.missed_at: list = []
         self.int_mismatch = 0                               # settlements whose label spacing != reported interval
+        self.back = 0                                       # label moved backwards (B-19: >= FLAP_MIN = two contracts)
+        self.stale = 0                                      # responses showing an already passed label (ignored)
 
     def _miss(self, T: int) -> None:
         self.missed += 1
         self.missed_at.append(T)
 
     def observe(self, t_ms: int, rate: float, next_ms: int, int_h: float) -> None:
+        if self.label is not None and next_ms < self.label:
+            if next_ms <= t_ms:
+                self.stale += 1
+                return                                      # a stale response still showing a passed settlement
+            self.back += 1
         if self.label is not None and next_ms > self.label:
             T = self.label
             period = self.period_h if self.period_h is not None else self.last_int
@@ -462,12 +496,17 @@ def analyse(files: list, since_ns: Optional[int] = None, min_turnover: float = 5
            "params": dict(min_turnover=min_turnover, fee_rt_bps=fee_rt_bps, max_dev_bps=max_dev_bps)}
     for (v, b), tr in tracks.items():
         st = vst[v]
+        st.setdefault("intervals", Counter())[tr.last_int] += 1
+        st["stale"] = st.get("stale", 0) + tr.stale
+        if tr.back >= FLAP_MIN:
+            st["flap"] = st.get("flap", 0) + 1
+            continue
         st["settles"] = st.get("settles", 0) + len(tr.settles)
         st["missed"] = st.get("missed", 0) + tr.missed
         st["mismatch"] = st.get("mismatch", 0) + tr.int_mismatch
-        st.setdefault("intervals", Counter())[tr.last_int] += 1
     res["venues"] = {v: dict(s, settles=s.get("settles", 0), missed=s.get("missed", 0), mismatch=s.get("mismatch", 0),
-                             intervals=dict(s.get("intervals", {}))) for v, s in vst.items()}
+                             flap=s.get("flap", 0), stale=s.get("stale", 0), intervals=dict(s.get("intervals", {})))
+                     for v, s in vst.items()}
     if first is None:
         return res
     lo_ms, hi_ms = first // 1_000_000, last // 1_000_000
@@ -495,7 +534,9 @@ def _pair(b, a, c, ta: Track, tc: Track, turn: dict, bs: list, lo: int, mid: int
         p.update(basis_p10=_q(marks, 0.10), basis_p50=_q(marks, 0.50), basis_p90=_q(marks, 0.90))
     (fa1, na1), (fc1, nc1) = _accrual(ta.settles, lo, mid), _accrual(tc.settles, lo, mid)
     (fa2, na2), (fc2, nc2) = _accrual(ta.settles, mid, hi), _accrual(tc.settles, mid, hi)
-    if marks and abs(statistics.median(marks)) > max_dev:
+    if ta.back >= FLAP_MIN or tc.back >= FLAP_MIN:
+        p["status"] = "ambiguous"
+    elif marks and abs(statistics.median(marks)) > max_dev:
         p["status"] = "identity"
     elif p["turnover_min"] < min_turnover:
         p["status"] = "liquidity"
@@ -549,7 +590,11 @@ def report(a: dict, top: int = 30) -> str:
     out += ["", "Terlewat = settlement yang observasi terakhirnya basi atau labelnya macet, atau yang jatuh di celah data; "
             "tidak ditebak. Panjang periode diambil dari jarak label venue bila pergantiannya terlihat tanpa celah "
             "(B-16); kolom 'jarak label ≠ interval venue' menghitung settlement yang jaraknya berbeda dari interval yang "
-            "dilaporkan venue.", "",
+            "dilaporkan venue. Koin dengan label bolak-balik (dua kontrak berbeda di bawah satu nama, B-19; dibuang dan "
+            "tidak ikut dihitung di tabel ini): " + (", ".join(f"{v} {s.get('flap', 0)}" for v, s in sorted(a["venues"].items()))
+                                                     or "–") + ". Respons basi (label yang sudah lewat, diabaikan "
+            "agar settlement tidak terhitung dua kali): " + (", ".join(f"{v} {s.get('stale', 0)}" for v, s in
+                                                                     sorted(a["venues"].items())) or "–") + ".", "",
             f"## 2. Peringkat pasangan (out-of-sample, {min(top, len(a['ranked']))} teratas dari {len(a['ranked'])})", "",
             "Sisi posisi dipilih dari **paruh pertama** jendela (short venue yang funding-nya lebih tinggi, long yang "
             "lain) dan dinilai hanya di **paruh kedua**. bps/hari dari notional satu leg, sebelum fee.", "",
@@ -578,9 +623,11 @@ def report(a: dict, top: int = 30) -> str:
             "mark venue pertama / venue kedua − 1. Hanya funding yang sudah settle yang dihitung.", "",
             "## 3. Dikecualikan", ""]
     why = Counter(p["status"] for p in a["pairs"] if p["status"] != "ok")
-    names = {"liquidity": "likuiditas (turnover di bawah batas)", "identity": "identitas (harga mark tidak sebanding: "
-             "kemungkinan token berbeda di balik ticker sama)", "data": "data kurang (< 2 settlement per venue per paruh)"}
-    for k in ("liquidity", "identity", "data"):
+    names = {"ambiguous": "nama bentrok (label settlement bolak-balik: dua kontrak berbeda di bawah satu nama di satu "
+             "venue, B-19)", "liquidity": "likuiditas (turnover di bawah batas)", "identity": "identitas (harga mark tidak "
+             "sebanding: kemungkinan token berbeda di balik ticker sama)", "data": "data kurang (< 2 settlement per venue "
+             "per paruh)"}
+    for k in ("ambiguous", "liquidity", "identity", "data"):
         out.append(f"- {names[k]}: {why.get(k, 0):,} pasangan")
     out += ["", "**Batas:** funding hanya; risiko basis saat buka/tutup, likuidasi leg yang merugi, dan transfer modal "
             "antar venue belum dihitung. Satu jendela pasar; paruh 2 yang positif belum menjamin bulan berikutnya.", ""]
@@ -621,7 +668,7 @@ def forward(files: list, cut_ns: int, capital: float = 1000.0, fee_rt_bps: float
     rule = dict(FWD_RULE, **(rule or {}))
     sel = _collect(files, None, cut_ns, basis_every, BASIS_CAP, progress)
     fw = {"cut_ns": cut_ns, "sel_first_ns": sel["first"], "sel_last_ns": sel["last"], "rule": rule, "capital": capital,
-          "fee_rt_bps": fee_rt_bps, "selected": [], "candidates": 0, "pairs_seen": 0, "eval_first_ns": None,
+          "fee_rt_bps": fee_rt_bps, "selected": [], "candidates": 0, "pairs_seen": 0, "ambiguous": 0, "eval_first_ns": None,
           "eval_last_ns": None, "per_leg_usd": None, "usd_total": 0.0, "usd_per_day": None, "pct_year": None,
           "eval_days": 0.0, "daily": []}
     if sel["first"] is None:
@@ -631,9 +678,13 @@ def forward(files: list, cut_ns: int, capital: float = 1000.0, fee_rt_bps: float
     for (v, b) in sel["tracks"]:
         by_base[b].append(v)
     cands = []
+    flapping = {k for k, tr in sel["tracks"].items() if tr.back >= FLAP_MIN}
+    fw["ambiguous"] = len({b for _, b in flapping})
     for b, vs in sorted(by_base.items()):
         for a, c in combinations(sorted(vs), 2):
             fw["pairs_seen"] += 1
+            if (a, b) in flapping or (c, b) in flapping:
+                continue                                    # data validity (B-19), not a performance filter
             smp = sel["basis"].get((b, a, c))
             m = _select(b, a, c, sel["tracks"][(a, b)], sel["tracks"][(c, b)], sel["turn"], smp.xs if smp else [],
                         lo, hi, rule)
@@ -766,7 +817,7 @@ def report_forward(fw: dict) -> str:
             f"Evaluasi: {md.utc(fw['eval_first_ns'])} → {md.utc(fw['eval_last_ns'])} ({24 * fw['eval_days']:.1f} jam)."
             if fw["eval_first_ns"] is not None else "Evaluasi: belum ada data evaluasi sesudah titik potong."), "",
             rule, "", f"## 1. Pasangan terpilih ({len(fw['selected'])} dari {fw['candidates']:,} yang lolos aturan, "
-            f"{fw['pairs_seen']:,} pasangan dilihat)", "",
+            f"{fw['pairs_seen']:,} pasangan dilihat; {fw['ambiguous']} koin dibuang karena nama bentrok, B-19)", "",
             "| Koin | Pasangan | Short / long | Selisih seleksi (bps/hari) | Hari searah | Lebar basis (bps) | "
             "Turnover min ($ juta) |", "|---|---|---|---|---|---|---|"]
     for p in fw["selected"]:

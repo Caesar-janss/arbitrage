@@ -219,3 +219,15 @@ serentak. Tes ditulis dulu (2 merah: gerak USDT/IDR −200 bps satu round membua
 buku USDT/IDR hilang di round sebelumnya), lalu hijau. Mutation 11/11 untuk seluruh uji artefak (6 lama + 5 baru:
 syarat round berurutan, skala bps, simpan mid sebelumnya, teruskan gerak ke koin positif, sampel semua round). Suite
 penuh hijau.
+
+## Jalur 1 — nama bentrok (B-19) dan respons basi (B-20) (basis main `18bfaee`, setelah PR #25)
+
+Diagnosis satu kali di md-tokyo (`diag_missed.py`, hanya baca): 641 dari 671 settlement Binance yang terlewat berasal dari
+CAT, labelnya bolak-balik antara dua jadwal dengan interval 4 ↔ 8 jam → dua kontrak di bawah satu nama. Tes ditulis dulu:
+6 merah, termasuk uji ke depan yang **memilih** koin bentrok itu. Saat merancang deteksi "label mundur", builder menguji
+apakah respons basi (label yang sudah lewat) akan salah terhitung: tes baru merah pada kode lama — settlement terhitung
+dua kali (B-20, ada sejak B-13). Dua tes batas ditambah sebelum mutation: tiga kontrak senama, dan dua perubahan jadwal sah
+tidak membuang koin (satu ekspektasi tes builder salah: pergeseran di jam +20 tidak menghasilkan label di masa depan →
+dipindah ke jam +18). Mutation 16/16 (aturan harga sama, pilih yang likuid, hapus, tetap terbuang, empat parser satu per
+satu, hitung mundur, abaikan basi, keluarkan dari hitungan venue, status pasangan, seleksi uji ke depan, ambang 2 dan
+9999). Suite penuh hijau.

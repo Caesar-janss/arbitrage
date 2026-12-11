@@ -658,3 +658,110 @@ class ForwardTest(unittest.TestCase):
                                                        "--capital", "0"]):
             r = subprocess.run([sys.executable, TOOL, *bad], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 2, bad)
+
+
+# ── B-19: two contracts on one venue under one name (Binance CAT stock perp vs 1000CAT) ─────────────────────────────
+class CollisionTest(unittest.TestCase):
+    NEXT = ParserTest.NEXT
+
+    def bn(self, rows):
+        prem = [{"symbol": s, "markPrice": m, "indexPrice": m, "lastFundingRate": "0.0001", "nextFundingTime": self.NEXT}
+                for s, m, _ in rows]
+        t24 = [{"symbol": s, "quoteVolume": v} for s, _, v in rows]
+        return fs.parse_binance([prem, [], t24], {})
+
+    def test_different_assets_under_one_name_are_dropped_whatever_the_order(self):
+        rows = [("BTCUSDT", "90000", "1e9"), ("CATUSDT", "600", "2e7"), ("1000CATUSDT", "6.0", "5e7")]
+        for rs in (rows, rows[::-1]):
+            self.assertEqual(sorted(self.bn(rs)), ["BTC"])
+
+    def test_a_third_contract_cannot_bring_a_dropped_name_back(self):
+        rows = [("CATUSDT", "600", "2e7"), ("1000CATUSDT", "6.0", "5e7"), ("CAT2USDT", "1", "1"), ("1000000CATUSDT", "6000", "9e9")]
+        self.assertNotIn("CAT", self.bn(rows))
+
+    def test_the_same_token_under_two_multipliers_keeps_the_more_liquid_contract(self):
+        rows = [("PEPEUSDT", "0.0000121", "1e6"), ("1000PEPEUSDT", "0.012", "5e8")]
+        for rs in (rows, rows[::-1]):
+            q = self.bn(rs)
+            self.assertEqual(q["PEPE"][7], 5e8)
+            self.assertAlmostEqual(q["PEPE"][3], 0.000012, places=12)
+
+    def test_every_venue_parser_drops_a_collision(self):
+        bg = fs.parse_bitget([{"data": [{"symbol": s, "markPrice": m, "indexPrice": m, "bid1Price": m, "ask1Price": m,
+                                         "turnover24h": "1e7"} for s, m in (("CATUSDT", "600"), ("1000CATUSDT", "6"))]},
+                              {"data": [{"symbol": s, "fundingRate": "0.0001", "fundingRateInterval": "8",
+                                         "nextUpdate": str(self.NEXT)} for s in ("CATUSDT", "1000CATUSDT")]}], None)
+        by = fs.parse_bybit([{"result": {"list": [{"symbol": s, "fundingRate": "0.0001", "nextFundingTime": str(self.NEXT),
+                                                   "markPrice": m, "indexPrice": m, "bid1Price": m, "ask1Price": m,
+                                                   "turnover24h": "1e7"} for s, m in (("CATUSDT", "600"),
+                                                                                     ("1000CATUSDT", "6"))]}}], None)
+        insts = ("CAT-USDT-SWAP", "1000CAT-USDT-SWAP")
+        ok = fs.parse_okx([{"data": [{"instId": i, "fundingRate": "0.0001", "fundingTime": str(self.NEXT),
+                                      "nextFundingTime": str(self.NEXT + 8 * H)} for i in insts]},
+                           {"data": [{"instId": i, "last": m, "bidPx": m, "askPx": m, "volCcy24h": "1e5"}
+                                     for i, m in zip(insts, ("600", "6"))]},
+                           {"data": [{"instId": i, "markPx": m} for i, m in zip(insts, ("600", "6"))]}], None)
+        for name, q in (("bitget", bg), ("bybit", by), ("okx", ok)):
+            self.assertNotIn("CAT", q, name)
+
+    def test_a_flapping_label_is_counted(self):
+        tr, T = fs.Track(), nxt(START)
+        for k in range(8):
+            tr.observe(START + k * 60_000, 0.0001, T if k % 2 == 0 else T + 4 * H, 4 if k % 2 == 0 else 8)
+        self.assertEqual(tr.back, 3)
+
+    def test_a_stale_response_showing_a_passed_settlement_is_ignored(self):
+        tr, T = fs.Track(), nxt(START)
+        tr.observe(T - 60_000, 0.0001, T, 8)
+        tr.observe(T + 60_000, 0.0002, T + 8 * H, 8)
+        tr.observe(T + 120_000, 0.0001, T, 8)                                  # another server, not yet rolled over
+        tr.observe(T + 180_000, 0.0002, T + 8 * H, 8)
+        self.assertEqual((tr.settles, tr.missed, tr.back), ([(T, 0.0001, 8)], 0, 0))   # no double count, no flap
+
+    def flap_rounds(self, root, hours=96):
+        def bn(t):
+            k = (t - START) // (5 * 60_000)
+            return {"X": row(0.0003, nxt(t)), "C": row(0.0020, nxt(t) + (4 * H if k % 2 else 0), 8.0 if k % 2 else 4.0)}
+        write_rounds(root, {"binance": bn, "bybit": lambda t: {"X": row(0.0001, nxt(t)), "C": row(0.0001, nxt(t))}}, hours)
+
+    def test_analysis_drops_a_flapping_coin_and_keeps_it_out_of_the_venue_counts(self):
+        root = tempfile.mkdtemp()
+        try:
+            self.flap_rounds(root)
+            a = fs.analyse(fs.round_files(root))
+            st = {p["base"]: p["status"] for p in a["pairs"]}
+            self.assertEqual(st, {"X": "ok", "C": "ambiguous"})
+            self.assertEqual(a["venues"]["binance"]["flap"], 1)
+            self.assertEqual(a["venues"]["binance"]["missed"], 0)                 # the flapping coin's misses are not counted
+            self.assertEqual(a["venues"]["bybit"]["flap"], 0)
+            txt = fs.report(a)
+            self.assertIn("nama bentrok", txt)
+            self.assertIn("binance 1", txt)
+            self.assertIn("Respons basi", txt)
+            self.assertEqual(a["venues"]["binance"]["stale"], 0)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_two_genuine_schedule_changes_do_not_drop_a_coin(self):
+        root = tempfile.mkdtemp()
+        try:
+            def bn(t):
+                moved = START + 18 * H <= t < START + 18 * H + 5 * 60_000 or START + 50 * H <= t < START + 50 * H + 5 * 60_000
+                return {"X": row(0.0003, nxt(t) - (4 * H if moved and nxt(t) - 4 * H > t else 0))}
+            write_rounds(root, {"binance": bn, "bybit": const(0.0001)}, 96)
+            a = fs.analyse(fs.round_files(root))
+            self.assertEqual([p["status"] for p in a["pairs"]], ["ok"])
+            self.assertEqual(a["venues"]["binance"]["flap"], 0)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_forward_selection_skips_a_flapping_coin(self):
+        root = tempfile.mkdtemp()
+        try:
+            self.flap_rounds(root, 144)
+            fw = fs.forward(fs.round_files(root), CUT * 10**6)
+            self.assertEqual([p["base"] for p in fw["selected"]], ["X"])
+            self.assertEqual(fw["ambiguous"], 1)
+            self.assertIn("nama bentrok", fs.report_forward(fw))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
