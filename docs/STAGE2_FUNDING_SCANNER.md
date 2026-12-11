@@ -16,6 +16,7 @@ bash tools/install_funding_scanner_service.sh                       # service, d
 journalctl -u funding-scanner -n 20                                 # status tiap 10 menit
 python3 tools/funding_scanner.py --report ~/fscan --last-hours 336 > ~/fscan_report.txt
 python3 tools/funding_scanner.py --report ~/fscan --forward-from 2026-12-07T15:00Z --capital 1000 > ~/fscan_forward.txt
+python3 tools/funding_scanner.py --report ~/fscan --forward-from 2026-12-14T00:00Z --carry1 > ~/fscan_carry1.txt
 ```
 
 Uji ke depan (§9): `--forward-from` memilih pasangan dari data SEBELUM waktu itu dengan aturan yang dikunci, lalu
@@ -31,6 +32,7 @@ Opsi laporan: `--min-turnover 5e6` (USD 24 jam di KEDUA venue), `--fee-rt-bps 22
 | Bitget USDT-FUTURES | `/api/v3/market/tickers?category=USDT-FUTURES`, `/api/v3/market/current-fund-rate?category=USDT-FUTURES` | `bid1Price`, `ask1Price`, `markPrice`, `indexPrice`, `turnover24h`; `fundingRate`, `fundingRateInterval`, `nextUpdate` | Field VERIFIED; "symbol kosong = semua simbol" belum dinyatakan eksplisit di dokumen → `--probe` |
 | Bybit linear | `/v5/market/tickers?category=linear` | `fundingRate`, `nextFundingTime`, `fundingIntervalHour`, `markPrice`, `indexPrice`, `bid1Price`, `ask1Price`, `turnover24h` | VERIFIED; perp USDC (`…PERP`) dan kontrak berjangka dibuang |
 | OKX SWAP | `/api/v5/public/funding-rate?instId=ANY`, `/api/v5/market/tickers?instType=SWAP`, `/api/v5/public/mark-price?instType=SWAP` | `fundingRate`, `fundingTime` (label periode berjalan), `nextFundingTime`, `bidPx`, `askPx`, `last`, `volCcy24h` (koin dasar), `markPx` | Dokumen tidak terbaca (terlalu besar); **VERIFIED oleh `--probe` di md-tokyo 2026-12-01**: 543 perp, BTC/ETH konsisten dengan venue lain |
+| Spot (carry satu venue, sejak 2026-12-11) | Binance `/api/v3/ticker/bookTicker` + `/api/v3/ticker/24hr?type=MINI`; Bitget `/api/v3/market/tickers?category=SPOT`; Bybit `/v5/market/tickers?category=spot`; OKX `/api/v5/market/tickers?instType=SPOT` | Binance `bidPrice`, `askPrice`, `quoteVolume`; Bitget/Bybit `bid1Price`, `ask1Price`, `turnover24h`; OKX `bidPx`, `askPx`, `volCcy24h` | Binance VERIFIED (scanner spot/IDR); Bitget dari contoh resmi 2026-12-11; Bybit field harga dari dokumen resmi; OKX `volCcy24h` = volume dalam mata uang kutipan untuk SPOT (ingatan builder, dokumen tidak terbaca) → **`--probe` wajib sebelum restart**: turnover BTC spot harus ratusan juta dolar |
 
 Kontrak "1000PEPE" dipetakan ke token (PEPE) dan harga dibagi pengali, jadi venue dengan dan tanpa pengali bisa
 dibandingkan. Ticker yang sama tetapi token berbeda (umum di koin ekor) dibuang lewat filter identitas (§3).
@@ -79,9 +81,9 @@ Bila tidak ada, jalur 1 ditutup.
 
 ## 6. Tes
 
-`tools/tests/test_funding_scanner.py` (66 tes; parser dengan field dari dokumen resmi, scanner dengan fetcher palsu,
+`tools/tests/test_funding_scanner.py` (81 tes; parser dengan field dari dokumen resmi, scanner dengan fetcher palsu,
 settlement, panjang periode dari jarak label (B-16), sampel basis berbatas, out-of-sample, uji ke depan, filter, laporan,
-CLI). Mutation 31/31 + 5/5 (OKX), lalu 22/22 untuk B-16 dan uji ke depan, lalu 16/16 untuk B-19/B-20
+CLI). Mutation 31/31 + 5/5 (OKX), lalu 22/22 untuk B-16 dan uji ke depan, lalu 16/16 untuk B-19/B-20, lalu 21/22 untuk spot dan carry satu venue (1 mutan setara)
 (`docs/review/stage2/REGRESSION_LOG.md`).
 
 ## 7. Probe pertama di md-tokyo (2026-12-01)
@@ -152,3 +154,35 @@ koin seperti itu bisa lolos seleksi pada kode sebelumnya. Jumlah koin yang dibua
 **Kriteria (usulan; keputusan Jansen ±14–21 Des)**: net portofolio sesudah fee positif dan di atas biaya infrastruktur
 yang dibutuhkan untuk menjalankannya (VM kecil + IP statis), pada hari-hari biasa (tidak bergantung pada satu koin),
 tanpa leg yang geraknya mendekati batas likuidasi pada leverage yang direncanakan. Bila tidak, jalur 1 ditutup.
+
+## 10. Carry satu venue: beli spot + short perp di exchange yang sama (2026-12-11)
+
+Kenapa: selisih funding antar venue (§2) hanya menangkap SELISIH dua rate dan butuh modal di dua exchange. Carry satu venue
+menangkap rate PENUH saat funding positif (short perp menerima), di satu exchange, tanpa transfer modal; leg spot tidak
+membayar funding dan tidak bisa dilikuidasi. Dipilih Jansen ("anda pilihkan") untuk diukur paralel dengan §9.
+
+**Data**: scanner merekam ticker spot keempat venue sejak restart dengan versi ini (hanya koin yang punya perp di salah
+satu venue). Sebelum itu, premi perp vs spot memakai index venue sebagai pengganti spot.
+
+**Laporan biasa §4** (out-of-sample per paruh, eksploratif): koin × venue yang punya spot di venue yang sama; funding paruh
+1 negatif = perlu short spot → tidak dihitung. Fee buka + tutup kedua leg pada tier dasar (asumsi sampai G-20): Binance
+30, Bybit 31, Bitget 32, OKX 30 bps (2 × (spot 10 + perp 5 / 5,5 / 6 / 5)).
+
+**Uji ke depan dengan aturan dikunci** (`--forward-from 2026-12-14T00:00Z --carry1`): aturan `FWD1_RULE` dan titik potong
+ditetapkan 2026-12-11, saat titik potong itu masih di masa depan (tidak ada data sesudahnya yang bisa dilihat):
+
+1. spot tersedia di venue yang sama sebelum titik potong (karena itu **scanner harus sudah di-restart sebelum
+   2026-12-14T00:00Z**);
+2. turnover 24 jam perp ≥ $10 juta dan spot ≥ $2 juta;
+3. funding rata-rata seluruh jendela seleksi > 0 dan positif pada ≥ 70 % hari UTC;
+4. lebar premi perp vs spot p10–p90 ≤ 60 bps, median ≤ 500 bps (identitas);
+5. ≥ 2 settlement; koin bentrok (B-19) dibuang; satu venue per koin (funding tertinggi); 10 teratas menurut funding.
+
+Evaluasi seperti §9: masuk = jual perp di bid + beli spot di ask pada round pertama sesudah titik potong; keluar =
+kebalikannya pada round terakhir; funding = settlement perp sesudah masuk; fee per venue; modal dibagi rata, notional per
+leg = modal ÷ (2 × pasangan). Gerak merugikan leg short dilaporkan: bila spot tidak dihitung sebagai jaminan margin di akun
+itu, margin perp sendiri yang harus menahannya.
+
+**Kriteria (usulan; keputusan Jansen ±21 Des)**: sama dengan §9 — net portofolio sesudah fee positif pada hari-hari biasa,
+tidak bergantung pada satu koin, dibanding imbal hasil berisiko lebih rendah (bukan biaya VM, karena carry tidak butuh
+kecepatan atau bot).
