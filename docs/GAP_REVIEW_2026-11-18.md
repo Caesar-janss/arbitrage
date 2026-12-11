@@ -61,7 +61,7 @@ Prioritas: **T** = menentukan go/no-go, **S** = perlu sebelum uang sungguhan, **
 
 | # | Celah | Kenapa penting | Cara cek | Siapa | Prio |
 |---|---|---|---|---|---|
-| G-18 | Legalitas dan akses Binance/Bitget (dan API dari server Tokyo) untuk penduduk Indonesia; pajak kripto | Bisa membatalkan venue atau menambah biaya per transaksi | Riset sumber resmi (OJK, ketentuan exchange); bukan nasihat hukum | Jansen (builder bisa riset awal) | S |
+| G-18 | Legalitas dan akses Binance/Bitget (dan API dari server Tokyo) untuk penduduk Indonesia; pajak kripto. **2026-12-11: PMK 50/2025 — PPh 22 final 0,21 % (exchange dalam negeri) / 1 % (luar negeri, setor sendiri bila belum ada pemungut), termasuk barter (B-21). Pertanyaan ke konsultan: (1) perp di exchange luar negeri kena 1 % per transaksi atau PPh atas laba? (2) tukar USDT → koin di exchange luar negeri = jual? (3) kewajiban setor sendiri per transaksi?** | Bisa membatalkan venue atau menambah biaya per transaksi | Riset sumber resmi (OJK, ketentuan exchange); bukan nasihat hukum | Jansen (builder bisa riset awal) | S |
 | G-19 | Keamanan API: sub-account, key trade-only, withdraw OFF, whitelist IP; IP eksternal VM **terkonfirmasi Ephemeral (35.243.90.225, 2026-11-19; berganti 34.180.88.255 setelah VM dihentikan
 untuk ganti tipe 2026-12-09 — bukti bahwa whitelist pada IP ephemeral pasti rusak)**, reservasi IP statis belum dilakukan | Whitelist rusak setelah VM berhenti/menyala; key tanpa whitelist berisiko | Console GCP: cek tipe IP, reservasi IP statis (biaya kecil) sebelum membuat key | Jansen | S |
 | G-20 | **Tier fee akun** (spot, futures, maker/taker, diskon BNB/BGB) | Variabel terbesar di semua tabel. Dasar terverifikasi 2026-11-18: Binance USDⓈ-M maker 0,02 % / taker 0,05 % (BNB −10 %); Bitget futures maker 0,02 % / taker 0,06 %; Bitget spot 0,1 % (BGB 0,08 %) | Screenshot halaman fee akun | Jansen | T |
@@ -152,3 +152,6 @@ ditutup seperti spot, dan sisa jalur adalah funding/carry (rendah, stabil, berga
   paralel dengan uji ke depan §9: scanner merekam spot keempat venue; uji ke depan carry dengan aturan dan titik potong
   2026-12-14T00:00Z dikunci 2026-12-11 (`docs/STAGE2_FUNDING_SCANNER.md` §10). Wajib sebelum 14 Des 00:00Z: merge, `--probe`
   (spot OKX `volCcy24h` belum terverifikasi), restart funding-scanner. Keputusan carry ±21 Des.
+- 2026-12-11: jalur 3 — lonjakan IDR terbukti premi lokal (kurs koin dalam rupiah, bukan data basi) dan bertahan pada
+  skenario pajak penuh untuk BTC (±5 episode/hari). Perekam kedalaman Indodax dan laporan kapasitas ditambahkan
+  (`docs/STAGE2_IDR_SCANNER.md` §9–10); keputusan ±21 Des. Pajak (B-21) kini bagian dari kriteria semua jalur.

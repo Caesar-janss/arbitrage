@@ -12,6 +12,7 @@ cd ~/arbitrage && git pull
 python3 tools/idr_scanner.py --probe                     # sekali: kedua venue harus OK
 bash tools/install_idr_scanner_service.sh                # service, data di ~/idrscan, tiap 10 s
 python3 tools/idr_scanner.py --report ~/idrscan --last-hours 168 > ~/idr_report.txt
+python3 tools/idr_scanner.py --report ~/idrscan --last-hours 168 --tax-idx-bps 21 --tax-bn-bps 100 > ~/idr_tax.txt
 ```
 
 Opsi laporan: `--bn-fee-bps 10`, `--idx-fee-bps 30` (bila /api/pairs tidak memberi fee), `--min-rounds 2`,
@@ -51,8 +52,8 @@ menutup biaya transfer). Bila tidak ada, jalur 3 ditutup.
 
 ## 6. Tes
 
-`tools/tests/test_idr_scanner.py` (23 tes). Mutation 17/20 → 20/20 setelah tes durasi episode yang terputus, urutan
-peringkat dengan dua koin, dan daftar koin persis; uji artefak 6/6, lalu 11/11 dengan gerak USDT/IDR (`docs/review/stage2/REGRESSION_LOG.md`).
+`tools/tests/test_idr_scanner.py` (36 tes). Mutation 17/20 → 20/20 setelah tes durasi episode yang terputus, urutan
+peringkat dengan dua koin, dan daftar koin persis; uji artefak 6/6, lalu 11/11 dengan gerak USDT/IDR, lalu 18/19 untuk kedalaman dan kapasitas (1 mutan setara) (`docs/review/stage2/REGRESSION_LOG.md`).
 
 ## 7. Laporan pertama (128,2 jam, sampai 2026-12-07)
 
@@ -82,3 +83,40 @@ dan likuid.
 Umur kutipan hanya tersedia untuk data sesudah scanner dimulai ulang dengan kode ini (`git pull` +
 `sudo systemctl restart idr-scanner`).
 
+## 9. Hasil uji artefak dan skenario pajak (2026-12-11)
+
+**Bukan kutipan basi.** Diagnosis satu kali (`diag_idr.py`, 216 jam): 211 kejadian dengan ≥ 20 koin positif serentak
+(arah beli Binance → jual Indodax). Pada puncaknya, yang menyimpang dari median 1 jam-nya sendiri: **kurs tersirat koin
+likuid** (harga rupiah Indodax ÷ harga USDT Binance) pada 144 kejadian, buku USDT/IDR pada 25, campuran 42. Jadi harga koin
+dalam rupiah di Indodax naik lebih cepat daripada buku USDT/IDR mengikutinya — premi lokal (mirip "kimchi premium"), bukan
+data basi. Lama kejadian p50 2 round (±20 s), p90 ±2 menit, maks ±16 menit; jam UTC terbanyak 23:00 (06:00 WIB, 36
+kejadian). Terbesar: 2026-12-04 23:07Z (USDT/IDR +1,6 %, kurs koin +5 %; guncangan rupiah).
+
+**Pajak (PMK 50/2025, berlaku 1 Agustus 2025; bukan nasihat pajak):** PPh 22 final atas penjualan aset kripto 0,21 % di
+exchange dalam negeri, 1 % di exchange luar negeri (disetor sendiri bila exchange belum ditunjuk pemungut); berlaku juga
+untuk barter. Untuk arah B: jual koin di Indodax (+21 bps); tukar USDT ke koin di Binance — bila dihitung sebagai jual di
+platform luar negeri, +100 bps. Hasil (`--bn-fee-bps` 31 / 131 sebagai pengganti pajak, sebelum opsi pajak ada):
+
+| Skenario | BTC: round positif | BTC: episode/hari | Koin-round positif (arah B) | Serentak ≥ 5 koin |
+|---|---|---|---|---|
+| tanpa pajak (fee 50 bps) | 4,9 % | 21,4 | 493.332 | 83 % |
+| + 21 bps (dalam negeri) | 3,7 % | 17,1 | 402.946 | 73 % |
+| + 121 bps (+ luar negeri) | 1,6 % | 5,3 (durasi p50 40 s) | 186.020 | 40 % |
+
+Kejadian BTC bertahan bahkan dengan pajak penuh: saat positif, selisihnya sering jauh di atas biaya. Yang belum diketahui:
+**berapa dolar yang bisa diambil** (ticker tidak membawa ukuran).
+
+## 10. Kapasitas dari kedalaman order book (2026-12-11)
+
+Scanner kini juga merekam `/api/depth/{pair}` untuk BTC, USDT, ETH, SOL, XRP, DOGE, STRK, APE (20 level per sisi; 8
+panggilan per round = 48/menit pada interval 10 s, ditambah ticker 6/menit; batas Indodax 180/menit). Laporan §2c, arah B:
+tiap round, jual koin ke bid Indodax, beli USDT dari ask USDT/IDR Indodax, beli koin kembali di ask Binance (dibatasi
+jumlah level teratas Binance), sampai potongan pertama yang marginnya ≤ 0. Satu kejadian = round positif berturut-turut,
+dihitung **sekali** pada round terbaiknya (pelajaran B-14). Pajak sebagai opsi `--tax-idx-bps`, `--tax-bn-bps`.
+
+Batas yang tetap: buku USDT/IDR dipakai bersama semua koin tetapi dihitung per koin; kutipan tiap 10 s (kejadian lebih
+pendek terlewat); biaya dan waktu transfer untuk menyeimbangkan inventori belum masuk; arah A tidak diukur.
+
+**Kriteria (usulan; keputusan Jansen ±21 Des, setelah ±7 hari data kedalaman):** $/hari pada skenario pajak penuh (21 +
+100) cukup besar untuk membayar waktu membangun eksekusi (akun Indodax, bot, inventori di dua venue) dan risiko transfer;
+bukan bergantung pada satu atau dua kejadian. Bila tidak, jalur 3 ditutup.
