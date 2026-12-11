@@ -231,3 +231,15 @@ tidak membuang koin (satu ekspektasi tes builder salah: pergeseran di jam +20 ti
 dipindah ke jam +18). Mutation 16/16 (aturan harga sama, pilih yang likuid, hapus, tetap terbuang, empat parser satu per
 satu, hitung mundur, abaikan basi, keluarkan dari hitungan venue, status pasangan, seleksi uji ke depan, ambang 2 dan
 9999). Suite penuh hijau.
+
+## Jalur 1 — rekaman spot dan carry satu venue (basis main `cda4987`, setelah PR #26)
+
+Tes ditulis dulu: 11 merah (parser spot empat venue, venue spot terdaftar, aturan simpan spot, analisis carry per paruh,
+uji ke depan carry, laporan, CLI). Satu ekspektasi teks laporan builder berbeda huruf kapital → teks laporan diubah.
+Sebelum mutation: index perp dibuat berbeda dari mid spot (agar "pakai index padahal spot ada" tertangkap), koin dengan
+hari positif ≥ 70 % tetapi rata-rata negatif, buku spot bersilang. Mutation putaran 1: 17/21; selamat = perbandingan harga
+spot lewat mid (tes token sama dua pengali di spot), `_keep` di loop scan (koin spot-saja di dua venue spot), pembuangan
+koin bentrok di seleksi carry (tes koin bentrok), dan satu pola mutan salah tulis di skrip builder (diperbaiki; tes koin
+spot-saja). Putaran akhir **21/22**; satu mutan setara: penjaga "leg spot tidak di-observe" — Track yang menerima label
+`None` tidak pernah mencatat settlement, jadi hasilnya sama; penjaga dipertahankan untuk kejelasan. Suite penuh hijau
+(322 tes).

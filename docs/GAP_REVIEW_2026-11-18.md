@@ -148,3 +148,7 @@ ditutup seperti spot, dan sisa jalur adalah funding/carry (rendah, stabil, berga
   1000CAT, 641 dari 670 terlewat; koin seperti itu bisa lolos seleksi uji ke depan) dan B-20 (respons basi → settlement
   terhitung dua kali) diperbaiki sebelum laporan uji ke depan pertama. Setelah merge: `sudo systemctl restart
   funding-scanner` (parser berubah).
+- 2026-12-11: Jansen mendelegasikan ("anda pilihkan") → **carry satu venue (beli spot + short perp) diukur sekarang**,
+  paralel dengan uji ke depan §9: scanner merekam spot keempat venue; uji ke depan carry dengan aturan dan titik potong
+  2026-12-14T00:00Z dikunci 2026-12-11 (`docs/STAGE2_FUNDING_SCANNER.md` §10). Wajib sebelum 14 Des 00:00Z: merge, `--probe`
+  (spot OKX `volCcy24h` belum terverifikasi), restart funding-scanner. Keputusan carry ±21 Des.
