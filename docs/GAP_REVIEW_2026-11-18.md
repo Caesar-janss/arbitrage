@@ -144,3 +144,7 @@ ditutup seperti spot, dan sisa jalur adalah funding/carry (rendah, stabil, berga
   biaya masuk). Uji ke depan funding dengan aturan dikunci, titik potong 2026-12-07T15:00Z
   (`docs/STAGE2_FUNDING_SCANNER.md` §9); uji artefak IDR (`docs/STAGE2_IDR_SCANNER.md` §8). Keputusan jalur 1 dan 3
   ±14–21 Des; bila funding lolos → VM kecil baru dengan IP statis sebelum API key; bila tidak → md-tokyo dihapus.
+- 2026-12-11: laporan funding 234,6 jam (`docs/STAGE2_FUNDING_SCANNER.md` §8). B-19 (nama bentrok: Binance CAT perp saham vs
+  1000CAT, 641 dari 670 terlewat; koin seperti itu bisa lolos seleksi uji ke depan) dan B-20 (respons basi → settlement
+  terhitung dua kali) diperbaiki sebelum laporan uji ke depan pertama. Setelah merge: `sudo systemctl restart
+  funding-scanner` (parser berubah).

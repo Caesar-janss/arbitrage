@@ -45,6 +45,12 @@ dibandingkan. Ticker yang sama tetapi token berbeda (umum di koin ekor) dibuang 
   celah, BUKAN interval yang dilaporkan venue. Binance bisa melaporkan interval yang tidak sama dengan jadwalnya sendiri;
   aturan lama lalu menghitung satu settlement "terlewat" per settlement dan membagi rate dengan jam yang salah. Kolom
   "jarak label ≠ interval venue" di §1 laporan menghitung kejadiannya.
+- **Nama bentrok** (B-19, 2026-12-11): bila dua simbol di SATU venue terbaca sebagai nama yang sama (Binance: perp saham
+  Caterpillar `CATUSDT` dan token `1000CATUSDT`), parser menyimpan yang lebih likuid bila harga per token sama (token sama,
+  pengali beda), dan membuang nama itu bila harganya berbeda. Data yang sudah terekam tidak bisa dipisah; koin yang
+  labelnya mundur ke waktu yang masih akan datang ≥ 3 kali dibuang dari analisis, uji ke depan, dan hitungan venue.
+- **Respons basi** (B-20): observasi yang masih menampilkan label yang sudah lewat diabaikan. Sebelumnya, respons basi
+  dalam 5 menit sesudah pergantian label membuat settlement yang sama terhitung dua kali. Jumlahnya per venue ada di §1.
 - **Akrual per jam** = jumlah rate yang settle ÷ jam yang dicakupnya, jadi venue 1 jam, 4 jam, dan 8 jam sebanding.
 - **Tanpa hindsight**: jendela dibagi dua. Sisi (short venue yang funding-nya lebih tinggi, long yang lain) dipilih dari
   **paruh pertama**, dinilai hanya di **paruh kedua**. Ini menjawab "apakah selisihnya bertahan", bukan "berapa yang
@@ -73,9 +79,9 @@ Bila tidak ada, jalur 1 ditutup.
 
 ## 6. Tes
 
-`tools/tests/test_funding_scanner.py` (57 tes; parser dengan field dari dokumen resmi, scanner dengan fetcher palsu,
+`tools/tests/test_funding_scanner.py` (66 tes; parser dengan field dari dokumen resmi, scanner dengan fetcher palsu,
 settlement, panjang periode dari jarak label (B-16), sampel basis berbatas, out-of-sample, uji ke depan, filter, laporan,
-CLI). Mutation 31/31 + 5/5 (OKX), lalu 22/22 untuk B-16 dan uji ke depan
+CLI). Mutation 31/31 + 5/5 (OKX), lalu 22/22 untuk B-16 dan uji ke depan, lalu 16/16 untuk B-19/B-20
 (`docs/review/stage2/REGRESSION_LOG.md`).
 
 ## 7. Probe pertama di md-tokyo (2026-12-01)
@@ -105,6 +111,13 @@ Contoh BTC: funding Binance +0,92, Bitget −0,43, Bybit +1,00, OKX +0,67 bps/8 
     ulang dengan laporan sesudah perbaikan.
   - risiko likuidasi leg yang merugi belum diukur.
 
+Laporan sesudah B-16 (234,6 jam, sampai 2026-12-11 02:55Z): 478 pasangan dinilai, 297 positif di paruh 2, 71 menutup fee
+≤ 7 hari, 51 di antaranya searah ≥ 70 % hari. FIGHT TIDAK berlipat dua seperti dikhawatirkan, tetapi menurun (Binance/Bybit
+50,7 → 26,2; Binance/Bitget 54,9 → 23,5 bps/hari); POWER naik (7,8 → 37,3 / 24,5); ZETA lonjakan sesaat (321 / 264
+bps/hari, basis p10 −160 / −128 bps); carry stabil: PEPE 13,8 → 9,5, ALGO 7,6 → 9,5, STRK 9,1 → 8,6 (100 % / 91 % hari).
+Binance 670 terlewat: diagnosis (`diag_missed.py`, satu kali) menunjukkan 641 dari koin CAT (B-19); sisanya perubahan
+jadwal perp saham (STRC 8; GS, NVDA, LRCX, HD, QCOM, ZM, BAC, PYPL masing-masing 1).
+
 ## 9. Uji ke depan dengan aturan dikunci (2026-12-09)
 
 Tujuan: memisahkan "memilih" dari "menilai". Aturan pemilihan ditetapkan di chat 2026-12-07, dilengkapi 2026-12-09
@@ -129,6 +142,10 @@ masuk (short menerima rate-nya, long membayar rate-nya); settlement yang jatuh d
 venue itu dan dihitung di kolom "terlewat". Fee 22 bps per pasangan. Modal dibagi rata: notional per leg = modal ÷ (2 ×
 pasangan yang masuk), leverage 1×. Juga dilaporkan: gerak harga merugikan terbesar per leg (kenaikan mark untuk short,
 penurunan untuk long) dan net portofolio bila ditutup di akhir tiap hari.
+
+**Validitas data (2026-12-11, sebelum laporan uji ke depan pertama dijalankan)**: koin dengan nama bentrok (B-19) di
+salah satu venue tidak boleh dipilih. Ini bukan filter kinerja: data koin itu mencampur dua kontrak. Tes menunjukkan
+koin seperti itu bisa lolos seleksi pada kode sebelumnya. Jumlah koin yang dibuang tercetak di §1 laporan.
 
 **Yang belum masuk model**: fill nyata (kutipan tiap 60 s), transfer modal antar venue, rate limit, legalitas (G-18).
 
