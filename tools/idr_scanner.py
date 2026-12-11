@@ -67,8 +67,9 @@ def parse_indodax_pairs(j) -> dict:
 
 def parse_indodax(js, meta=None) -> dict:
     """[/api/ticker_all] -> {BASE: [bid_idr, ask_idr, vol_idr, taker_fee_bps | None, status, server_time_s | None]}
-    (IDR pairs only). server_time (recorded since 2026-12-09) is when Indodax last updated that ticker: the quote's age.
-    Older rows have 5 fields."""
+    (IDR pairs only). server_time (recorded since 2026-12-09) is ONE value per response, the same for every ticker, in
+    whole seconds: when Indodax built the (cached) ticker_all response, so fetch time - server_time = age of that cache
+    (+ clock offset, + up to 1 s of truncation). Older rows have 5 fields."""
     (j,) = fs._js(js, 1)
     tick = j.get("tickers") if isinstance(j, dict) else None
     out = {}
@@ -114,13 +115,15 @@ def _Sample() -> fs.Sample:
 
 class _Art:
     """Stale-quote check per direction: positive coin-rounds, how many came with >= CLUSTER_K coins positive in the
-    same round, the Binance mid move since the previous round and the age of the Indodax quote, for positives."""
+    same round, and for positives the Binance mid move and the USDT/IDR mid move since the previous round and the age of
+    the Indodax response. Many coins at once with a USDT/IDR jump points at the shared USDT/IDR book, with a Binance move
+    or an old response at a stale Indodax ticker."""
 
     def __init__(self):
         self.pos = self.clustered = self.k_max = 0
-        self.mv, self.age = _Sample(), _Sample()
+        self.mv, self.umv, self.age = _Sample(), _Sample(), _Sample()
 
-    def round(self, hits: list, cluster_k: int) -> None:
+    def round(self, hits: list, cluster_k: int, umv: Optional[float]) -> None:
         k = len(hits)
         self.k_max = max(self.k_max, k)
         for mv, age in hits:
@@ -128,12 +131,14 @@ class _Art:
             self.clustered += k >= cluster_k
             if mv is not None:
                 self.mv.add(mv)
+            if umv is not None:
+                self.umv.add(umv)
             if age is not None:
                 self.age.add(age)
 
     def stats(self) -> dict:
         return {"pos": self.pos, "clustered": self.clustered, "k_max": self.k_max, "mv_pos_p50": self.mv.q(0.5),
-                "age_pos_p50": self.age.q(0.5)}
+                "umv_pos_p50": self.umv.q(0.5), "age_pos_p50": self.age.q(0.5)}
 
 
 class _Dir:
@@ -181,7 +186,8 @@ def analyse(files: list, since_ns: Optional[int] = None, bn_fee_bps: float = 10.
     coins: dict = defaultdict(lambda: {"A": _Dir(), "B": _Dir(), "prem": _Sample(), "blocked_rounds": 0,
                                        "identity_rounds": 0, "vol_usd": None, "fee": None, "seen": -2, "bn_mid": None})
     art = {"A": _Art(), "B": _Art()}
-    mv_all, age_all = _Sample(), _Sample()
+    mv_all, umv_all, age_all = _Sample(), _Sample(), _Sample()
+    u_prev = (-2, None)                                     # (round index, USDT/IDR mid)
     vst: dict = defaultdict(lambda: {"ok": 0, "err": 0})
     first = last = None
     n = no_usdt = 0
@@ -209,6 +215,10 @@ def analyse(files: list, since_ns: Optional[int] = None, bn_fee_bps: float = 10.
                 continue
             ub, ua = u[0], u[1]
             umid = (ub + ua) / 2
+            umv = abs(umid / u_prev[1] - 1) * 1e4 if u_prev[0] == n - 1 and u_prev[1] else None
+            u_prev = (n, umid)
+            if umv is not None:
+                umv_all.add(umv)
             usdt_fee = u[3] if u[3] is not None else idx_fee_bps
             t1 = (v.get("indodax") or {}).get("t1")
             hits = {"A": [], "B": []}
@@ -247,14 +257,14 @@ def analyse(files: list, since_ns: Optional[int] = None, bn_fee_bps: float = 10.
                 c["vol_usd"] = r[2] / umid if r[2] else None
                 c["fee"] = fc
             for d in ("A", "B"):
-                art[d].round(hits[d], cluster_k)
+                art[d].round(hits[d], cluster_k, umv)
             if progress and n % 20000 == 0:
                 progress(f"… {n:,} rounds, until {md.utc(t)}")
     days = (last - first) / 86_400e9 if first is not None and last > first else 0.0
     res = {"first_ns": first, "last_ns": last, "rounds": n, "no_usdt_rounds": no_usdt, "venues": dict(vst),
            "usdt_fee": usdt_fee, "coins": {}, "ranked": [],
            "artifact": {"A": art["A"].stats(), "B": art["B"].stats(), "cluster_k": cluster_k,
-                        "mv_all_p50": mv_all.q(0.5), "age_all_p50": age_all.q(0.5)},
+                        "mv_all_p50": mv_all.q(0.5), "umv_all_p50": umv_all.q(0.5), "age_all_p50": age_all.q(0.5)},
            "params": dict(bn_fee_bps=bn_fee_bps, idx_fee_bps=idx_fee_bps, min_net_bps=min_net_bps, min_rounds=min_rounds,
                           max_dev_bps=max_dev_bps, min_vol_usd=min_vol_usd)}
     for b, c in coins.items():
@@ -303,19 +313,22 @@ def report(a: dict, top: int = 30) -> str:
         out.append("| (tidak ada koin dengan net positif) | | | | | | | | | |")
     A = a["artifact"]
     out += ["", "## 2b. Uji artefak (kutipan basi?)", "",
-            f"Koin-round dengan net > {P['min_net_bps']:g} bps, semua koin (tanpa batas volume). Gerak Binance = |mid "
-            f"sekarang / mid round sebelumnya − 1|; umur kutipan = waktu ambil − server_time ticker Indodax. Semua "
-            f"koin-round: gerak p50 {_n(A['mv_all_p50'])} bps, umur p50 {_n(A['age_all_p50'], '{:.0f}')} s.", "",
+            f"Koin-round dengan net > {P['min_net_bps']:g} bps, semua koin (tanpa batas volume). Gerak = |mid sekarang / "
+            f"mid round sebelumnya − 1|, untuk koin di Binance dan untuk buku USDT/IDR Indodax (dipakai semua koin). Umur "
+            f"respons = waktu ambil − server_time ticker_all Indodax (satu nilai per respons, detik bulat). Biasanya: gerak "
+            f"Binance p50 {_n(A['mv_all_p50'])} bps, gerak USDT/IDR p50 {_n(A['umv_all_p50'])} bps, umur p50 "
+            f"{_n(A['age_all_p50'])} s.", "",
             f"| Arah | Koin-round positif | Di round dengan ≥ {A['cluster_k']} koin positif | Maks koin positif per round "
-            "| Gerak Binance p50 positif (bps) | Umur kutipan Indodax p50 positif (s) |", "|---|---|---|---|---|---|"]
+            "| Gerak Binance p50 positif (bps) | Gerak USDT/IDR p50 positif (bps) | Umur respons Indodax p50 positif (s) |",
+            "|---|---|---|---|---|---|---|"]
     for d in ("A", "B"):
         x = A[d]
         sh = f" ({100 * x['clustered'] / x['pos']:.0f} %)" if x["pos"] else ""
         out.append(f"| {DIRS[d]} | {x['pos']:,} | {x['clustered']:,}{sh} | {x['k_max']:,} | {_n(x['mv_pos_p50'])} | "
-                   f"{_n(x['age_pos_p50'], '{:.0f}')} |")
-    out += ["", "Bila sebagian besar positif datang serentak di banyak koin, bersama gerak Binance jauh di atas biasanya "
-            "atau kutipan Indodax yang tua, itu kutipan basi (harga Indodax belum ikut gerak), bukan peluang yang bisa "
-            "dieksekusi. Umur kosong = round direkam sebelum 2026-12-09 (belum ada server_time)."]
+                   f"{_n(x['umv_pos_p50'])} | {_n(x['age_pos_p50'])} |")
+    out += ["", "Bacaan: positif yang serentak di banyak koin bersama **gerak USDT/IDR** besar → buku USDT/IDR sesaat "
+            "janggal (cek apakah kutipannya bisa dieksekusi); bersama **gerak Binance** besar atau **respons tua** → "
+            "ticker Indodax basi, bukan peluang. Umur kosong = round direkam sebelum 2026-12-09 (belum ada server_time)."]
     out += ["", "## 3. Premi harga lokal vs Binance (mid, bps, sebelum fee; positif = lebih mahal di Indodax)", "",
             "| Koin | p10 | p50 | p90 | Round diblokir (maintenance/suspend/deposit ditutup) | Round identitas (beda token?) |",
             "|---|---|---|---|---|---|"]

@@ -51,8 +51,8 @@ menutup biaya transfer). Bila tidak ada, jalur 3 ditutup.
 
 ## 6. Tes
 
-`tools/tests/test_idr_scanner.py` (21 tes). Mutation 17/20 → 20/20 setelah tes durasi episode yang terputus, urutan
-peringkat dengan dua koin, dan daftar koin persis; uji artefak 6/6 (`docs/review/stage2/REGRESSION_LOG.md`).
+`tools/tests/test_idr_scanner.py` (23 tes). Mutation 17/20 → 20/20 setelah tes durasi episode yang terputus, urutan
+peringkat dengan dua koin, dan daftar koin persis; uji artefak 6/6, lalu 11/11 dengan gerak USDT/IDR (`docs/review/stage2/REGRESSION_LOG.md`).
 
 ## 7. Laporan pertama (128,2 jam, sampai 2026-12-07)
 
@@ -66,14 +66,19 @@ peringkat dengan dua koin, dan daftar koin persis; uji artefak 6/6 (`docs/review
 
 Untuk menguji dugaan §7 tanpa menebak:
 
-- scanner kini menyimpan `server_time` tiap ticker Indodax (kolom ke-6; baris lama tetap terbaca) → **umur kutipan** =
-  waktu ambil − server_time;
+- scanner kini menyimpan `server_time` Indodax (kolom ke-6; baris lama tetap terbaca). **Dicek di md-tokyo
+  2026-12-09: satu nilai per respons, sama untuk ke-244 koin, dalam detik bulat** — jadi ini waktu respons (cache)
+  `ticker_all`, bukan waktu per koin (versi pertama dokumen ini keliru menyebutnya per ticker, B-18). **Umur respons** =
+  waktu ambil − server_time; 30 round pertama: 1,0–5,7 s (memuat selisih jam VM vs Indodax dan pembulatan ≤ 1 s);
 - laporan §2b menghitung, per arah: koin-round positif; berapa yang muncul di round dengan **≥ 5 koin positif
-  sekaligus**; jumlah koin positif terbanyak dalam satu round; **gerak mid Binance** sejak round sebelumnya (p50 positif
-  vs semua); umur kutipan (p50 positif vs semua).
+  sekaligus**; jumlah koin positif terbanyak dalam satu round; untuk koin-round positif vs biasanya: **gerak mid
+  Binance** dan **gerak mid USDT/IDR Indodax** sejak round sebelumnya, dan umur respons.
 
-Bacaan: bila sebagian besar positif serentak di banyak koin, bersama gerak Binance jauh di atas biasanya atau kutipan
-Indodax yang tua, itu artefak kutipan basi → jalur 3 ditutup kecuali tersisa positif yang terpisah, bertahan, dan likuid.
+Cache normal 1–6 s tidak bisa menjelaskan +806 bps di BTC (dalam 5 s BTC di Binance biasanya bergerak beberapa bps).
+Bacaan: positif serentak di banyak koin bersama **gerak USDT/IDR** besar → buku USDT/IDR sesaat janggal (dipakai semua
+koin; perlu dicek apakah kutipan itu bisa dieksekusi); bersama **gerak Binance** besar atau **respons tua** → ticker
+Indodax basi. Keduanya bukan peluang yang bisa diulang → jalur 3 ditutup kecuali tersisa positif yang terpisah, bertahan,
+dan likuid.
 Umur kutipan hanya tersedia untuk data sesudah scanner dimulai ulang dengan kode ini (`git pull` +
 `sudo systemctl restart idr-scanner`).
 

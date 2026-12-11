@@ -210,3 +210,12 @@ Setelah itu **28/28** (22 funding: periode dari jarak label, batas 30 menit, tak
 berbatas, tiga filter seleksi, satu-per-koin, urutan, hindsight, harga masuk, jendela funding, isi settlement terlewat,
 gerak merugikan, baris harian, modal per leg, konflik CLI, tanpa kutipan keluar; 6 IDR: batas klaster, gerak lintas
 celah, arah umur kutipan, reset per round, parser `server_time`, maks koin). Suite penuh hijau (296 tes).
+
+## Jalur 3 — gerak USDT/IDR di uji artefak, B-18 (basis main `c4eda07`, setelah PR #24)
+
+Cek di md-tokyo setelah restart: `server_time` sama untuk semua 244 koin dalam satu respons (umur 1,0–5,7 s), jadi ia
+tidak bisa membedakan "ticker satu koin basi" dari "buku USDT/IDR janggal" — keduanya membuat banyak koin positif
+serentak. Tes ditulis dulu (2 merah: gerak USDT/IDR −200 bps satu round membuat 5 koin positif; tidak ada gerak bila
+buku USDT/IDR hilang di round sebelumnya), lalu hijau. Mutation 11/11 untuk seluruh uji artefak (6 lama + 5 baru:
+syarat round berurutan, skala bps, simpan mid sebelumnya, teruskan gerak ke koin positif, sampel semua round). Suite
+penuh hijau.
