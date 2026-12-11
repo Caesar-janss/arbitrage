@@ -66,9 +66,18 @@ BASIS_CAP = 512                       # basis samples kept per coin x venue pair
 # was read. Changing it after seeing results turns the forward test into hindsight: add a new rule with a new name.
 FWD_RULE = dict(min_turnover=10e6, min_consistent=0.70, max_basis_width_bps=60.0, top=10, one_per_coin=True,
                 min_settles=2, max_dev_bps=500.0)
+# Carry-on-one-venue forward rule, fixed 2026-12-11 with its cut 2026-12-14T00:00Z (in the future when fixed, so no data
+# after the cut existed). Spot quotes are recorded from the scanner restart on 2026-12-11/12.
+FWD1_RULE = dict(min_turnover=10e6, min_spot_turnover=2e6, min_positive_days=0.70, max_basis_width_bps=60.0, top=10,
+                 one_per_coin=True, min_settles=2, max_dev_bps=500.0)
 R_RATE, R_NEXT, R_INT, R_MARK, R_INDEX, R_BID, R_ASK, R_TURN = range(8)
 SAME_ASSET_TOL = 0.02  # two contracts on one venue mapping to one name are the same token if marks agree this closely
 FLAP_MIN = 3           # label moved backwards this often: the venue served two contracts under one name (B-19)
+SPOT = "_spot"         # venue-name suffix of a spot market (rows: funding fields None, then bid, ask, turnover)
+# Carry on one venue (long spot + short perp): taker fees opening AND closing both legs at the base tier, in bps:
+# 2 x (spot 10 + perp 5 / 5.5 / 6 / 5). Assumption until the account's fee tiers are confirmed (G-20).
+FEE1_RT_BPS = {"binance": 30.0, "bybit": 31.0, "bitget": 32.0, "okx": 30.0}
+FEE1_DEFAULT_BPS = 30.0
 _MULT = re.compile(r"^(1000000|100000|10000|1000|1M)([A-Z].*)$")
 
 
@@ -106,6 +115,17 @@ def _row(rate, next_ms, int_h, mark, index, bid, ask, turn, mult) -> Optional[li
     return [rate, int(next_ms), _pos(int_h) or DEFAULT_INTERVAL_H, *px, _pos(turn)]
 
 
+def _px(r: list) -> Optional[float]:
+    return r[R_MARK] or ((r[R_BID] + r[R_ASK]) / 2 if r[R_BID] and r[R_ASK] else None)
+
+
+def _srow(bid, ask, turn, mult) -> Optional[list]:
+    bid, ask = _pos(bid), _pos(ask)
+    if not bid or not ask or bid > ask:
+        return None
+    return [None, None, None, None, None, bid / mult, ask / mult, _pos(turn)]
+
+
 class _Rows(dict):
     """Rows by name for one venue (B-19). Two symbols that map to the same name (Binance: CAT stock perpetual and the
     1000CAT token) are kept only when their per-token mark prices agree (one token, two multipliers: the more liquid
@@ -122,7 +142,7 @@ class _Rows(dict):
         if old is None:
             self[base] = row
             return
-        ma, mb = old[R_MARK], row[R_MARK]
+        ma, mb = _px(old), _px(row)
         if ma and mb and abs(ma / mb - 1) <= SAME_ASSET_TOL:
             if (row[R_TURN] or 0) > (old[R_TURN] or 0):
                 self[base] = row
@@ -242,6 +262,56 @@ def parse_okx(js, meta=None) -> dict:
     return dict(out)
 
 
+def parse_binance_spot(js, meta=None) -> dict:
+    """[/api/v3/ticker/bookTicker, /api/v3/ticker/24hr?type=MINI] -> spot rows (bid, ask, quoteVolume)."""
+    book, t24 = _js(js, 2)
+    tv = {r.get("symbol"): r.get("quoteVolume") for r in (t24 if isinstance(t24, list) else []) if isinstance(r, dict)}
+    out = _Rows()
+    for r in book if isinstance(book, list) else []:
+        nb = norm_base(r.get("symbol")) if isinstance(r, dict) else None
+        if nb:
+            row = _srow(r.get("bidPrice"), r.get("askPrice"), tv.get(r.get("symbol")), nb[1])
+            if row:
+                out.put(nb[0], row)
+    return dict(out)
+
+
+def _spot_list(rows, sym_key: str, bid_key: str, ask_key: str, turn_key: str, sym=lambda s: s) -> dict:
+    out = _Rows()
+    for r in rows:
+        nb = norm_base(sym(r.get(sym_key))) if isinstance(r, dict) else None
+        if nb:
+            row = _srow(r.get(bid_key), r.get(ask_key), r.get(turn_key), nb[1])
+            if row:
+                out.put(nb[0], row)
+    return dict(out)
+
+
+def parse_bybit_spot(js, meta=None) -> dict:
+    """[/v5/market/tickers?category=spot] (bid1Price, ask1Price, turnover24h)."""
+    (tick,) = _js(js, 1)
+    return _spot_list(_items(tick, "result", "list"), "symbol", "bid1Price", "ask1Price", "turnover24h")
+
+
+def parse_bitget_spot(js, meta=None) -> dict:
+    """[/api/v3/market/tickers?category=SPOT] (bid1Price, ask1Price, turnover24h; official example 2026-12-11)."""
+    (tick,) = _js(js, 1)
+    return _spot_list(_items(tick, "data"), "symbol", "bid1Price", "ask1Price", "turnover24h")
+
+
+def _okx_spot_sym(inst) -> Optional[str]:
+    if isinstance(inst, str) and inst.endswith("-USDT") and inst.count("-") == 1:
+        return inst[:-len("-USDT")] + QUOTE
+    return None
+
+
+def parse_okx_spot(js, meta=None) -> dict:
+    """[/api/v5/market/tickers?instType=SPOT] (bidPx, askPx, volCcy24h = quote-currency volume for SPOT; to be
+    confirmed by `--probe`: BTC-USDT must show hundreds of millions)."""
+    (tick,) = _js(js, 1)
+    return _spot_list(_items(tick, "data"), "instId", "bidPx", "askPx", "volCcy24h", _okx_spot_sym)
+
+
 @dataclass
 class PerpVenue:
     name: str
@@ -265,6 +335,11 @@ def default_venues() -> list:
         PerpVenue("bybit", "api.bybit.com", ("/v5/market/tickers?category=linear",), parse_bybit),
         PerpVenue("okx", "www.okx.com", ("/api/v5/public/funding-rate?instId=ANY", "/api/v5/market/tickers?instType=SWAP",
                                          "/api/v5/public/mark-price?instType=SWAP"), parse_okx),
+        PerpVenue("binance" + SPOT, "api.binance.com", ("/api/v3/ticker/bookTicker", "/api/v3/ticker/24hr?type=MINI"),
+                  parse_binance_spot),
+        PerpVenue("bitget" + SPOT, "api.bitget.com", ("/api/v3/market/tickers?category=SPOT",), parse_bitget_spot),
+        PerpVenue("bybit" + SPOT, "api.bybit.com", ("/v5/market/tickers?category=spot",), parse_bybit_spot),
+        PerpVenue("okx" + SPOT, "www.okx.com", ("/api/v5/market/tickers?instType=SPOT",), parse_okx_spot),
     ]
 
 
@@ -279,6 +354,15 @@ def snapshot(fetcher, v: PerpVenue, meta_every_s: float = 3600.0) -> dict:
         return {"t0": t0, "t1": time.time_ns(), "q": q}
     except Exception as e:                                  # isolate: one venue failing never stops a round
         return {"t0": t0, "t1": time.time_ns(), "err": f"{type(e).__name__}: {e}"[:300]}
+
+
+def _keep(snaps: dict) -> dict:
+    """Spot rows only for coins with a perpetual somewhere this round, then the shared-coin rule (spread_scanner)."""
+    perp = {b for n, s in snaps.items() if not n.endswith(SPOT) and "q" in s for b in s["q"]}
+    for n, s in snaps.items():
+        if n.endswith(SPOT) and "q" in s:
+            s["q"] = {b: r for b, r in s["q"].items() if b in perp}
+    return ss.keep_shared(snaps)
 
 
 # ── recording ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -314,7 +398,7 @@ def scan(venues: list, out: str, stop: threading.Event, fetcher, interval: float
                     snaps[name] = fu.result(timeout=max(5.0, interval * 0.8))
                 except cf.TimeoutError:
                     snaps[name] = {"t0": t_round, "t1": time.time_ns(), "err": "slower than the round"}
-            ss.keep_shared(snaps)
+            _keep(snaps)
             writer.write(t_round, json.dumps({"t": t_round, "v": snaps}, separators=(",", ":")))
             writer.flush_if_due()
             rounds += 1
@@ -442,7 +526,10 @@ def _collect(files: list, since_ns: Optional[int] = None, until_ns: Optional[int
     tracks: dict = defaultdict(Track)                       # (venue, base) -> Track
     turn: dict = {}                                         # (venue, base) -> last 24 h turnover
     basis: dict = {}                                        # (base, a, b) -> Sample of (basis_bps, cost_short_a, cost_short_b)
+    basis1: dict = {}                                       # (venue, base) -> Sample of (perp vs spot bps, entry cost bps)
+    spot_seen: set = set()                                  # (perp venue, base) with a spot market on the same venue
     vst: dict = defaultdict(lambda: {"ok": 0, "err": 0, "coins": 0})
+    sst: dict = defaultdict(lambda: {"ok": 0, "err": 0, "coins": 0})
     first = last = None
     n = 0
     for path in files:
@@ -459,13 +546,22 @@ def _collect(files: list, since_ns: Optional[int] = None, until_ns: Optional[int
             last = t_ns if last is None else max(last, t_ns)
             t_ms = t_ns // 1_000_000
             n += 1
-            quotes = {}
+            quotes, spots = {}, {}
             for v, s in (rnd.get("v") or {}).items():
+                st = sst if v.endswith(SPOT) else vst
                 if "q" not in s:
-                    vst[v]["err"] += 1
+                    st[v]["err"] += 1
                     continue
-                vst[v]["ok"] += 1
-                vst[v]["coins"] = len(s["q"])
+                st[v]["ok"] += 1
+                st[v]["coins"] = len(s["q"])
+                if v.endswith(SPOT):
+                    pv = v[:-len(SPOT)]
+                    for b, r in s["q"].items():
+                        if r[R_TURN] is not None:
+                            turn[(v, b)] = r[R_TURN]
+                        spots.setdefault(b, {})[pv] = r
+                        spot_seen.add((pv, b))
+                    continue
                 for b, r in s["q"].items():
                     tracks[(v, b)].observe(t_ms, r[R_RATE], r[R_NEXT], r[R_INT])
                     if r[R_TURN] is not None:
@@ -482,18 +578,32 @@ def _collect(files: list, since_ns: Optional[int] = None, until_ns: Optional[int
                             if smp is None:
                                 smp = basis[(b, a, c)] = Sample(basis_cap)
                             smp.add(((ra[R_MARK] / rc[R_MARK] - 1) * 1e4, cost_a, cost_c))
+                for b, vs in quotes.items():
+                    for v, r in vs.items():
+                        sr = spots.get(b, {}).get(v)
+                        ref = (sr[R_BID] + sr[R_ASK]) / 2 if sr else r[R_INDEX]     # index until spot is recorded
+                        if r[R_MARK] and ref:
+                            cost = (sr[R_ASK] / r[R_BID] - 1) * 1e4 if sr and r[R_BID] else None
+                            smp = basis1.get((v, b))
+                            if smp is None:
+                                smp = basis1[(v, b)] = Sample(basis_cap)
+                            smp.add(((r[R_MARK] / ref - 1) * 1e4, cost))
             if progress and n % 2000 == 0:
                 progress(f"… {n:,} rounds, until {md.utc(t_ns)}")
-    return {"tracks": tracks, "turn": turn, "basis": basis, "vst": vst, "first": first, "last": last, "n": n}
+    return {"tracks": tracks, "turn": turn, "basis": basis, "vst": vst, "first": first, "last": last, "n": n,
+            "basis1": basis1, "spot_seen": spot_seen, "sst": sst}
 
 
 def analyse(files: list, since_ns: Optional[int] = None, min_turnover: float = 5e6, fee_rt_bps: float = 22.0,
-            max_dev_bps: float = 500.0, basis_every: int = 10, progress=None, basis_cap: int = BASIS_CAP) -> dict:
+            max_dev_bps: float = 500.0, basis_every: int = 10, progress=None, basis_cap: int = BASIS_CAP,
+            min_spot_turnover: float = 1e6) -> dict:
     col = _collect(files, since_ns, None, basis_every, basis_cap, progress)
     tracks, turn, basis, vst, first, last = (col[k] for k in ("tracks", "turn", "basis", "vst", "first", "last"))
     res = {"first_ns": first, "last_ns": last, "rounds": col["n"], "venues": {}, "pairs": [], "ranked": [],
            "basis_n_max": max((len(x.xs) for x in basis.values()), default=0),
-           "params": dict(min_turnover=min_turnover, fee_rt_bps=fee_rt_bps, max_dev_bps=max_dev_bps)}
+           "carry1": [], "carry1_ranked": [], "spot_venues": {v: dict(s) for v, s in col["sst"].items()},
+           "params": dict(min_turnover=min_turnover, fee_rt_bps=fee_rt_bps, max_dev_bps=max_dev_bps,
+                          min_spot_turnover=min_spot_turnover)}
     for (v, b), tr in tracks.items():
         st = vst[v]
         st.setdefault("intervals", Counter())[tr.last_int] += 1
@@ -520,6 +630,12 @@ def analyse(files: list, since_ns: Optional[int] = None, min_turnover: float = 5
             res["pairs"].append(_pair(b, a, c, tracks[(a, b)], tracks[(c, b)], turn, bs, lo_ms, mid, hi_ms + 1,
                                       min_turnover, fee_rt_bps, max_dev_bps))
     res["ranked"] = sorted((p for p in res["pairs"] if p["status"] == "ok"), key=lambda p: -p["oos_bps_day"])
+    for (v, b) in sorted(col["spot_seen"]):
+        if (v, b) in tracks:
+            smp = col["basis1"].get((v, b))
+            res["carry1"].append(_carry1(v, b, tracks[(v, b)], turn, smp.xs if smp else [], lo_ms, mid, hi_ms + 1,
+                                         min_turnover, min_spot_turnover, max_dev_bps))
+    res["carry1_ranked"] = sorted((p for p in res["carry1"] if p["status"] == "ok"), key=lambda p: -p["oos_bps_day"])
     return res
 
 
@@ -556,6 +672,49 @@ def _pair(b, a, c, ta: Track, tc: Track, turn: dict, bs: list, lo: int, mid: int
     return p
 
 
+def _positive_days(tr: Track, lo: int, hi: int) -> Optional[float]:
+    """Share of UTC days (with settlements) whose funding was positive: the short perpetual received it."""
+    days, good = 0, 0
+    for d in range(lo // DAY_MS, hi // DAY_MS + 1):
+        f, k = _accrual(tr.settles, d * DAY_MS, (d + 1) * DAY_MS)
+        if k:
+            days += 1
+            good += f > 0
+    return good / days if days else None
+
+
+def _carry1(v: str, b: str, tr: Track, turn: dict, bs: list, lo: int, mid: int, hi: int, min_turnover: float,
+            min_spot_turnover: float, max_dev: float) -> dict:
+    """Long spot + short perpetual on venue v: side fixed (positive funding only), first half chooses, second judges."""
+    fee = FEE1_RT_BPS.get(v, FEE1_DEFAULT_BPS)
+    p = {"base": b, "venue": v, "status": "ok", "h1_bps_day": None, "oos_bps_day": None, "oos_pct_yr": None,
+         "breakeven_days": None, "positive_days": None, "basis_p10": None, "basis_p50": None, "basis_p90": None,
+         "entry_bps_p50": None, "turn_perp": turn.get((v, b)) or 0.0, "turn_spot": turn.get((v + SPOT, b)) or 0.0,
+         "fee_rt": fee}
+    marks = [x[0] for x in bs]
+    if marks:
+        p.update(basis_p10=_q(marks, 0.10), basis_p50=_q(marks, 0.50), basis_p90=_q(marks, 0.90))
+    p["entry_bps_p50"] = _q([x[1] for x in bs if x[1] is not None], 0.50)
+    (f1, n1), (f2, n2) = _accrual(tr.settles, lo, mid), _accrual(tr.settles, mid, hi)
+    if tr.back >= FLAP_MIN:
+        p["status"] = "ambiguous"
+    elif marks and abs(statistics.median(marks)) > max_dev:
+        p["status"] = "identity"
+    elif p["turn_perp"] < min_turnover or p["turn_spot"] < min_spot_turnover:
+        p["status"] = "liquidity"
+    elif min(n1, n2) < 2:
+        p["status"] = "data"
+    if min(n1, n2) < 1:
+        return p
+    p["h1_bps_day"], p["oos_bps_day"] = 24e4 * f1, 24e4 * f2
+    if f1 <= 0 and p["status"] == "ok":
+        p["status"] = "negative"
+    p["oos_pct_yr"] = p["oos_bps_day"] * 365 / 100
+    p["breakeven_days"] = fee / p["oos_bps_day"] if p["oos_bps_day"] > 0 else None
+    p["positive_days"] = _positive_days(tr, lo, hi)
+    return p
+
+
 def _consistent(ta: Track, tc: Track, sign: int, lo: int, hi: int) -> Optional[float]:
     """Share of UTC days (with settlements on both venues) whose funding difference follows the chosen side."""
     days, good = 0, 0
@@ -570,6 +729,45 @@ def _consistent(ta: Track, tc: Track, sign: int, lo: int, hi: int) -> Optional[f
 
 def _n(x, fmt="{:.1f}") -> str:
     return "–" if x is None else fmt.format(x)
+
+
+def _report_carry1(a: dict, top: int) -> list:
+    out = ["## 4. Carry satu venue (beli spot + short perp di exchange yang sama; out-of-sample)", ""]
+    if not a["spot_venues"]:
+        return out + ["Di jendela ini belum ada data spot: scanner merekam ticker spot sejak versi 2026-12-11 (setelah restart "
+                     "service).", ""]
+    out += ["Spot: " + ", ".join(f"{v} {s['ok']:,} round ok / {s['err']:,} gagal" for v, s in sorted(a["spot_venues"].items()))
+            + ". Hanya funding positif yang bisa diambil (short perp menerima); pasangan yang funding paruh 1-nya negatif "
+            "perlu short spot dan tidak dihitung.", "",
+            f"Sisi dan koin dipilih dari paruh 1, dinilai di paruh 2. bps/hari dari notional satu leg, sebelum fee. Turnover "
+            f"min: perp ${a['params']['min_turnover'] / 1e6:g} juta, spot ${a['params']['min_spot_turnover'] / 1e6:g} juta.",
+            "", "| Koin | Venue | Paruh 1 (bps/hari) | Paruh 2 (bps/hari) | Paruh 2 (%/tahun) | Fee buka+tutup (bps) | "
+            "Hari balik fee | Hari positif | Premi perp vs spot p10 / p50 / p90 (bps) | Biaya masuk p50 (bps) | "
+            "Turnover perp / spot ($ juta) |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    rk = a["carry1_ranked"]
+    for p in rk[:top]:
+        out.append(f"| {p['base']} | {p['venue']} | {_n(p['h1_bps_day'], '{:.2f}')} | {_n(p['oos_bps_day'], '{:.2f}')} | "
+                   f"{_n(p['oos_pct_yr'])} % | {p['fee_rt']:g} | {_n(p['breakeven_days'])} | "
+                   f"{_n(p['positive_days'] and 100 * p['positive_days'], '{:.0f}')} % | {_n(p['basis_p10'])} / "
+                   f"{_n(p['basis_p50'])} / {_n(p['basis_p90'])} | {_n(p['entry_bps_p50'])} | "
+                   f"{p['turn_perp'] / 1e6:,.1f} / {p['turn_spot'] / 1e6:,.1f} |")
+    if not rk:
+        out.append("| (tidak ada yang lolos) | | | | | | | | | | |")
+    pos = [p for p in rk if p["oos_bps_day"] > 0]
+    week = [p for p in pos if p["breakeven_days"] is not None and p["breakeven_days"] <= 7]
+    steady = [p for p in week if (p["positive_days"] or 0) >= 0.7]
+    why = Counter(p["status"] for p in a["carry1"] if p["status"] != "ok")
+    names = {"negative": "funding paruh 1 negatif (perlu short spot)", "liquidity": "likuiditas perp/spot",
+             "identity": "identitas (spot dan perp berbeda token?)", "ambiguous": "nama bentrok (B-19)",
+             "data": "data kurang"}
+    out += ["", f"Dari {len(rk)} koin × venue yang dinilai: {len(pos)} positif di paruh 2, {len(week)} menutup fee dalam "
+            f"≤ 7 hari, {len(steady)} di antaranya positif pada ≥ 70 % hari. Dikecualikan: "
+            + ", ".join(f"{names[k]} {why.get(k, 0):,}" for k in names) + ".", "",
+            "**Premi perp vs spot** = mark perp / mid spot − 1 (sebelum spot terekam: mark / index). **Biaya masuk** = beli "
+            "spot di ask, jual perp di bid, sekali; dibayar balik saat keluar seperti §2. Fee = taker tier dasar kedua leg, "
+            "buka dan tutup (asumsi sampai tier akun dikonfirmasi, G-20). Modal pada leverage 1×: spot N + margin perp N = "
+            "2N, jadi %/tahun dari modal ≈ separuh kolom %/tahun.", ""]
+    return out
 
 
 def report(a: dict, top: int = 30) -> str:
@@ -631,6 +829,7 @@ def report(a: dict, top: int = 30) -> str:
         out.append(f"- {names[k]}: {why.get(k, 0):,} pasangan")
     out += ["", "**Batas:** funding hanya; risiko basis saat buka/tutup, likuidasi leg yang merugi, dan transfer modal "
             "antar venue belum dihitung. Satu jendela pasar; paruh 2 yang positif belum menjamin bulan berikutnya.", ""]
+    out += _report_carry1(a, top)
     return "\n".join(out)
 
 
@@ -658,19 +857,38 @@ def _day(ns: int) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(ns / 1e9))
 
 
+def _select1(v: str, b: str, tr: Track, turn: dict, bs: list, lo: int, hi: int, rule: dict):
+    """Carry on one venue (long spot + short perp on v): FWD1_RULE on data before the cut."""
+    f, n = _accrual(tr.settles, lo, hi)
+    if n < rule["min_settles"] or f is None or f <= 0:
+        return None                                         # negative funding would need a short spot position
+    marks = [x[0] for x in bs]
+    if not marks or abs(statistics.median(marks)) > rule["max_dev_bps"]:
+        return None
+    width = _q(marks, 0.90) - _q(marks, 0.10)
+    tp, tsp = turn.get((v, b)) or 0.0, turn.get((v + SPOT, b)) or 0.0
+    pos = _positive_days(tr, lo, hi)
+    if (tp < rule["min_turnover"] or tsp < rule["min_spot_turnover"] or width > rule["max_basis_width_bps"]
+            or pos is None or pos < rule["min_positive_days"]):
+        return None
+    return {"base": b, "a": v, "b": v + SPOT, "short": v, "long": v + SPOT, "spread_bps_day": 24e4 * f, "consistent": pos,
+            "basis_width": width, "turnover_min": tp, "turnover_spot": tsp, "fee_rt": FEE1_RT_BPS.get(v, FEE1_DEFAULT_BPS)}
+
+
 def forward(files: list, cut_ns: int, capital: float = 1000.0, fee_rt_bps: float = 22.0, rule: Optional[dict] = None,
-            basis_every: int = 10, progress=None) -> dict:
+            basis_every: int = 10, progress=None, mode: str = "pair") -> dict:
     """Pairs chosen by `rule` from rounds before `cut_ns` only; each is entered at the first round at or after the cut
     with quotes on both venues (sell the short venue's bid, buy the long venue's ask) and marked out at the last such round
     (buy the short venue's ask, sell the long venue's bid). Funding = settlements after the entry, short receives its
     rate, long pays its rate; settlements missed in data gaps are filled with that venue's mean settled rate in the
-    window and counted. Leverage 1x per leg: capital = 2 x notional per leg, split equally over the entered pairs."""
-    rule = dict(FWD_RULE, **(rule or {}))
+    window and counted. Leverage 1x per leg: capital = 2 x notional per leg, split equally over the entered pairs.
+    mode="carry1": long spot + short perpetual on ONE venue (FWD1_RULE); the spot leg pays no funding, fee per venue."""
+    rule = dict(FWD1_RULE if mode == "carry1" else FWD_RULE, **(rule or {}))
     sel = _collect(files, None, cut_ns, basis_every, BASIS_CAP, progress)
     fw = {"cut_ns": cut_ns, "sel_first_ns": sel["first"], "sel_last_ns": sel["last"], "rule": rule, "capital": capital,
           "fee_rt_bps": fee_rt_bps, "selected": [], "candidates": 0, "pairs_seen": 0, "ambiguous": 0, "eval_first_ns": None,
           "eval_last_ns": None, "per_leg_usd": None, "usd_total": 0.0, "usd_per_day": None, "pct_year": None,
-          "eval_days": 0.0, "daily": []}
+          "eval_days": 0.0, "daily": [], "mode": mode}
     if sel["first"] is None:
         return fw
     lo, hi = sel["first"] // 1_000_000, cut_ns // 1_000_000
@@ -680,7 +898,18 @@ def forward(files: list, cut_ns: int, capital: float = 1000.0, fee_rt_bps: float
     cands = []
     flapping = {k for k, tr in sel["tracks"].items() if tr.back >= FLAP_MIN}
     fw["ambiguous"] = len({b for _, b in flapping})
-    for b, vs in sorted(by_base.items()):
+    if mode == "carry1":
+        for (v, b) in sorted(sel["spot_seen"]):
+            if (v, b) not in sel["tracks"]:
+                continue
+            fw["pairs_seen"] += 1
+            if (v, b) in flapping:
+                continue                                    # data validity (B-19), not a performance filter
+            smp = sel["basis1"].get((v, b))
+            m = _select1(v, b, sel["tracks"][(v, b)], sel["turn"], smp.xs if smp else [], lo, hi, rule)
+            if m:
+                cands.append(m)
+    for b, vs in (sorted(by_base.items()) if mode != "carry1" else ()):
         for a, c in combinations(sorted(vs), 2):
             fw["pairs_seen"] += 1
             if (a, b) in flapping or (c, b) in flapping:
@@ -729,7 +958,8 @@ def _evaluate(files: list, cut_ns: int, fw: dict, fee: float, progress=None) -> 
         need[(p["short"], p["base"])] = Track()
         need[(p["long"], p["base"])] = Track()
         p.update(entered=False, entry_ns=None, exit_ns=None, adv_short=0.0, adv_long=0.0, funding_bps=None,
-                 price_bps=None, fee_bps=fee, net_bps=None, n_settles=(0, 0), missed=0, daily=[], _days={})
+                 price_bps=None, fee_bps=p.get("fee_rt", fee), net_bps=None, n_settles=(0, 0), missed=0, daily=[],
+                 _days={})
     n = 0
     for path in files:
         for ns, payload in md.read_file(path):
@@ -748,18 +978,19 @@ def _evaluate(files: list, cut_ns: int, fw: dict, fee: float, progress=None) -> 
             for (v, b), tr in need.items():
                 r = qs.get(v, {}).get(b)
                 if r:
-                    tr.observe(t_ms, r[R_RATE], r[R_NEXT], r[R_INT])
+                    if r[R_RATE] is not None:               # a spot leg has no funding
+                        tr.observe(t_ms, r[R_RATE], r[R_NEXT], r[R_INT])
             for p in sel:
                 rs, rl = qs.get(p["short"], {}).get(p["base"]), qs.get(p["long"], {}).get(p["base"])
                 if not rs or not rl:
                     continue
                 if not p["entered"]:
-                    if not (rs[R_BID] and rl[R_ASK] and rs[R_MARK] and rl[R_MARK]):
+                    if not (rs[R_BID] and rl[R_ASK] and rs[R_MARK] and (rl[R_MARK] or p["long"].endswith(SPOT))):
                         continue
                     p.update(entered=True, entry_ns=t_ns, _in=(rs[R_BID], rl[R_ASK]), _m0=(rs[R_MARK], rl[R_MARK]))
                 if rs[R_MARK]:
                     p["adv_short"] = max(p["adv_short"], rs[R_MARK] / p["_m0"][0] - 1)
-                if rl[R_MARK]:
+                if rl[R_MARK] and p["_m0"][1]:
                     p["adv_long"] = max(p["adv_long"], 1 - rl[R_MARK] / p["_m0"][1])
                 if rs[R_ASK] and rl[R_BID]:
                     p["exit_ns"] = t_ns
@@ -791,12 +1022,13 @@ def _evaluate(files: list, cut_ns: int, fw: dict, fee: float, progress=None) -> 
 
         p["funding_bps"] = funding(x)
         p["price_bps"] = price(*p["_out"])
-        p["net_bps"] = p["funding_bps"] + p["price_bps"] - fee
+        fee_p = p["fee_bps"]
+        p["net_bps"] = p["funding_bps"] + p["price_bps"] - fee_p
         p["n_settles"] = (len(rs_all), len(rl_all))
         p["missed"] = sum(1 for T in ts.missed_at if e < T <= x) + sum(1 for T in tl.missed_at if e < T <= x)
         for day, (t_end, out_s, out_l) in sorted(days.items()):
             f = funding(t_end)
-            p["daily"].append({"day": day, "funding_bps": f, "net_bps": f + price(out_s, out_l) - fee})
+            p["daily"].append({"day": day, "funding_bps": f, "net_bps": f + price(out_s, out_l) - fee_p})
 
 
 def _usd(x: float) -> str:
@@ -805,8 +1037,19 @@ def _usd(x: float) -> str:
 
 def report_forward(fw: dict) -> str:
     R = fw["rule"]
-    out = ["# Funding — uji ke depan (aturan pemilihan dikunci)", ""]
-    rule = (f"Aturan (dikunci 2026-12-07 dan 2026-12-09, sebelum data evaluasi dibaca): turnover 24 jam ≥ "
+    c1 = fw.get("mode") == "carry1"
+    out = ["# Funding — uji ke depan " + ("carry satu venue (beli spot + short perp; aturan dikunci)" if c1 else
+                                          "(aturan pemilihan dikunci)"), ""]
+    if c1:
+        rule = (f"Aturan (dikunci 2026-12-11 bersama titik potong 2026-12-14T00:00Z, yang saat itu masih di masa depan): "
+                f"spot tersedia di venue yang sama sebelum titik potong; turnover 24 jam perp ≥ ${R['min_turnover'] / 1e6:g} "
+                f"juta dan spot ≥ ${R['min_spot_turnover'] / 1e6:g} juta; funding rata-rata seleksi > 0 dan positif pada ≥ "
+                f"{100 * R['min_positive_days']:.0f} % hari; lebar premi perp vs spot p10–p90 ≤ {R['max_basis_width_bps']:g} "
+                f"bps; ≥ {R['min_settles']} settlement; {'satu venue per koin; ' if R['one_per_coin'] else ''}{R['top']} "
+                "teratas menurut funding SELURUH jendela seleksi. Posisi: beli spot, short perp, venue yang sama.")
+    else:
+        rule = ""
+    rule = rule or (f"Aturan (dikunci 2026-12-07 dan 2026-12-09, sebelum data evaluasi dibaca): turnover 24 jam ≥ "
             f"${R['min_turnover'] / 1e6:g} juta di kedua venue; searah pada ≥ {100 * R['min_consistent']:.0f} % hari; lebar "
             f"basis mark p10–p90 ≤ {R['max_basis_width_bps']:g} bps; ≥ {R['min_settles']} settlement per venue; "
             f"{'satu pasangan per koin; ' if R['one_per_coin'] else ''}{R['top']} teratas menurut selisih funding "
@@ -817,10 +1060,19 @@ def report_forward(fw: dict) -> str:
             f"Evaluasi: {md.utc(fw['eval_first_ns'])} → {md.utc(fw['eval_last_ns'])} ({24 * fw['eval_days']:.1f} jam)."
             if fw["eval_first_ns"] is not None else "Evaluasi: belum ada data evaluasi sesudah titik potong."), "",
             rule, "", f"## 1. Pasangan terpilih ({len(fw['selected'])} dari {fw['candidates']:,} yang lolos aturan, "
-            f"{fw['pairs_seen']:,} pasangan dilihat; {fw['ambiguous']} koin dibuang karena nama bentrok, B-19)", "",
-            "| Koin | Pasangan | Short / long | Selisih seleksi (bps/hari) | Hari searah | Lebar basis (bps) | "
-            "Turnover min ($ juta) |", "|---|---|---|---|---|---|---|"]
-    for p in fw["selected"]:
+            f"{fw['pairs_seen']:,} {'koin × venue' if c1 else 'pasangan'} dilihat; {fw['ambiguous']} koin dibuang karena "
+            "nama bentrok, B-19)", ""]
+    if c1:
+        out += ["| Koin | Venue | Funding seleksi (bps/hari) | Hari positif | Lebar premi perp vs spot (bps) | "
+                "Turnover perp / spot ($ juta) | Fee buka+tutup (bps) |", "|---|---|---|---|---|---|---|"]
+        for p in fw["selected"]:
+            out.append(f"| {p['base']} | {p['short']} | {p['spread_bps_day']:.2f} | {100 * p['consistent']:.0f} % | "
+                       f"{p['basis_width']:.1f} | {p['turnover_min'] / 1e6:,.1f} / {p['turnover_spot'] / 1e6:,.1f} | "
+                       f"{p['fee_rt']:g} |")
+    else:
+        out += ["| Koin | Pasangan | Short / long | Selisih seleksi (bps/hari) | Hari searah | Lebar basis (bps) | "
+                "Turnover min ($ juta) |", "|---|---|---|---|---|---|---|"]
+    for p in (fw["selected"] if not c1 else ()):
         out.append(f"| {p['base']} | {p['a']} / {p['b']} | {p['short']} / {p['long']} | {p['spread_bps_day']:.2f} | "
                    f"{100 * p['consistent']:.0f} % | {p['basis_width']:.1f} | {p['turnover_min'] / 1e6:,.1f} |")
     if not fw["selected"]:
@@ -840,7 +1092,9 @@ def report_forward(fw: dict) -> str:
             "perubahan basis dan spread. **Terlewat** = settlement di celah data, diisi rata-rata settlement venue itu. "
             "**Gerak merugikan** = kenaikan mark terbesar untuk leg short, penurunan terbesar untuk leg long, sejak masuk: "
             "sekitar 50 % sudah cukup untuk melikuidasi leg short pada leverage 2× (pada 1× mendekati 100 %); angka ini menentukan "
-            "berapa margin cadangan yang perlu.", "", "## 3. Portofolio", ""]
+            "berapa margin cadangan yang perlu." + (" Carry satu venue: leg long adalah spot (tanpa funding, tanpa "
+            "likuidasi); bila spot tidak dihitung sebagai jaminan margin di akun itu, margin perp sendiri harus menahan gerak "
+            "merugikan leg short." if c1 else ""), "", "## 3. Portofolio", ""]
     if fw["per_leg_usd"] is None:
         out += ["Belum ada pasangan yang masuk.", ""]
     else:
@@ -871,6 +1125,11 @@ def probe(venues: list, fetcher, log: Callable[[str], None] = print) -> int:
             log(f"FAIL {v.name:8s} {s['err']}")
             continue
         q = s["q"]
+        if v.name.endswith(SPOT):
+            sample = "; ".join(f"{b} bid {q[b][R_BID]} ask {q[b][R_ASK]}, turnover {q[b][R_TURN]}" for b in ("BTC", "ETH")
+                               if b in q)
+            log(f"OK   {v.name:12s} {len(q):4d} spot in {(s['t1'] - s['t0']) / 1e6:5.0f} ms | {sample}")
+            continue
         ivs = Counter(r[R_INT] for r in q.values())
         sample = "; ".join(f"{b} rate {q[b][R_RATE] * 1e4:+.2f} bps / {q[b][R_INT]:g} h, next {md.utc(q[b][R_NEXT] * 10**6)}, "
                            f"mark {q[b][R_MARK]}, bid {q[b][R_BID]} ask {q[b][R_ASK]}, turnover {q[b][R_TURN]}"
@@ -907,7 +1166,11 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--forward-from", type=_parse_utc, default=None, metavar="UTC",
                     help="with --report: forward test, choose on data before this time (e.g. 2026-12-07T15:00Z)")
     ap.add_argument("--capital", type=float, default=1000.0, help="with --forward-from: capital in USD (default 1000)")
+    ap.add_argument("--carry1", action="store_true",
+                    help="with --forward-from: carry on one venue, long spot + short perp (locked cut 2026-12-14T00:00Z)")
     a = ap.parse_args(argv)
+    if a.carry1 and a.forward_from is None:
+        ap.error("--carry1 needs --forward-from (the locked cut is 2026-12-14T00:00Z)")
     if a.forward_from is not None:
         if not a.report:
             ap.error("--forward-from needs --report DIR")
@@ -916,7 +1179,7 @@ def main(argv: Optional[list] = None) -> int:
         if a.capital <= 0:
             ap.error("--capital must be > 0")
         fw = forward(round_files(a.report), a.forward_from, a.capital, a.fee_rt_bps,
-                     progress=lambda m: print(m, file=sys.stderr, flush=True))
+                     progress=lambda m: print(m, file=sys.stderr, flush=True), mode="carry1" if a.carry1 else "pair")
         print(report_forward(fw))
         return 0
     if a.report:

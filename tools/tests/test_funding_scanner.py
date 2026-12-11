@@ -215,6 +215,21 @@ class ScanTest(unittest.TestCase):
         self.assertIn("down", last["other"]["err"])
         self.assertEqual(last["bybit"]["q"], {})                               # nothing shared this round
 
+    def test_spot_rows_are_written_only_for_coins_with_a_perpetual(self):
+        perp = fs.PerpVenue("bybit", "h", ("/a",), fs.parse_bybit)
+        spot = fs.PerpVenue("bybit_spot", "h", ("/s",), fs.parse_bybit_spot)
+        spot2 = fs.PerpVenue("okx_spot", "h", ("/s2",), fs.parse_bybit_spot)
+        book = {"result": {"list": [
+            {"symbol": "BTCUSDT", "bid1Price": "99.99", "ask1Price": "100.01", "turnover24h": "1e9"},
+            {"symbol": "SPOTUSDT", "bid1Price": "1", "ask1Price": "1.01", "turnover24h": "1e9"}]}}
+        f = FakeFetcher({("bybit", "/a"): bybit_payload({"BTC": 0.0001}), ("bybit_spot", "/s"): book,
+                         ("okx_spot", "/s2"): book})
+        fs.scan([perp, spot, spot2], self.root, threading.Event(), f, interval=0.01, max_rounds=1, log=lambda m: None)
+        v = self._read()[0]["v"]
+        self.assertEqual(sorted(v["bybit_spot"]["q"]), ["BTC"])                # SPOT is on two spot venues, no perp
+        self.assertEqual(sorted(v["okx_spot"]["q"]), ["BTC"])
+        self.assertEqual(sorted(v["bybit"]["q"]), ["BTC"])
+
     def test_disk_full_stops_with_code_3(self):
         a, b = venues_two()
         f = FakeFetcher({("bybit", "/a"): bybit_payload({"BTC": 0.0001}), ("other", "/m"): 0,
@@ -765,3 +780,198 @@ class CollisionTest(unittest.TestCase):
             self.assertIn("nama bentrok", fs.report_forward(fw))
         finally:
             shutil.rmtree(root, ignore_errors=True)
+
+
+# ── carry on one venue: long spot + short perpetual on the same exchange (spot rows recorded since 2026-12-11) ───────
+def srow(bid=99.99, ask=100.01, turn=1e9):
+    return [None, None, None, None, None, bid, ask, turn]
+
+
+CUT1 = START + 72 * H
+
+
+class SpotParserTest(unittest.TestCase):
+    def test_binance_spot_book_ticker_and_24h_mini(self):
+        book = [{"symbol": "BTCUSDT", "bidPrice": "90000.0", "bidQty": "1", "askPrice": "90000.1", "askQty": "1"},
+                {"symbol": "ETHBTC", "bidPrice": "0.03", "askPrice": "0.031"},
+                {"symbol": "XUSDT", "bidPrice": "0", "askPrice": "0"}]
+        t24 = [{"symbol": "BTCUSDT", "quoteVolume": "1500000000.5", "lastPrice": "90000"}]
+        q = fs.parse_binance_spot([book, t24], None)
+        self.assertEqual(q, {"BTC": [None, None, None, None, None, 90000.0, 90000.1, 1500000000.5]})
+
+    def test_bybit_bitget_okx_spot(self):
+        by = fs.parse_bybit_spot([{"result": {"category": "spot", "list": [
+            {"symbol": "BTCUSDT", "bid1Price": "90000", "bid1Size": "1", "ask1Price": "90001", "ask1Size": "1",
+             "turnover24h": "800000000"}, {"symbol": "BTCUSDC", "bid1Price": "1", "ask1Price": "1"}]}}], None)
+        self.assertEqual(by, {"BTC": [None, None, None, None, None, 90000.0, 90001.0, 8e8]})
+        bg = fs.parse_bitget_spot([{"code": "00000", "data": [
+            {"category": "SPOT", "symbol": "BTCUSDT", "lastPrice": "90253.5", "ask1Price": "90253.5",
+             "bid1Price": "90253.49", "turnover24h": "677732572.225658"}]}], None)
+        self.assertEqual(bg["BTC"][5:], [90253.49, 90253.5, 677732572.225658])
+        ok = fs.parse_okx_spot([{"code": "0", "data": [
+            {"instType": "SPOT", "instId": "BTC-USDT", "bidPx": "90000", "askPx": "90000.1", "volCcy24h": "900000000"},
+            {"instType": "SPOT", "instId": "BTC-USDC", "bidPx": "1", "askPx": "1"},
+            {"instType": "SPOT", "instId": "BTC-USDT-SWAP", "bidPx": "1", "askPx": "1"}]}], None)
+        self.assertEqual(ok, {"BTC": [None, None, None, None, None, 90000.0, 90000.1, 9e8]})
+
+    def test_a_crossed_spot_book_is_dropped(self):
+        self.assertEqual(fs.parse_binance_spot([[{"symbol": "BTCUSDT", "bidPrice": "90001", "askPrice": "90000"}], []],
+                                               None), {})
+
+    def test_one_spot_token_under_two_multipliers_keeps_the_more_liquid_book(self):
+        book = [{"symbol": "PEPEUSDT", "bidPrice": "0.0000120", "askPrice": "0.0000121"},
+                {"symbol": "1000PEPEUSDT", "bidPrice": "0.0120", "askPrice": "0.0121"}]
+        t24 = [{"symbol": "PEPEUSDT", "quoteVolume": "1e6"}, {"symbol": "1000PEPEUSDT", "quoteVolume": "5e8"}]
+        self.assertEqual(fs.parse_binance_spot([book, t24], None)["PEPE"][7], 5e8)
+
+    def test_spot_collision_uses_the_mid_price(self):
+        book = [{"symbol": "CATUSDT", "bidPrice": "600", "askPrice": "601"},
+                {"symbol": "1000CATUSDT", "bidPrice": "6", "askPrice": "6.01"}]
+        self.assertNotIn("CAT", fs.parse_binance_spot([book, []], None))
+
+    def test_spot_venues_are_scanned(self):
+        vs = {v.name: v for v in fs.default_venues()}
+        self.assertEqual(vs["binance_spot"].host, "api.binance.com")
+        self.assertEqual(vs["binance_spot"].paths, ("/api/v3/ticker/bookTicker", "/api/v3/ticker/24hr?type=MINI"))
+        self.assertEqual(vs["bybit_spot"].paths, ("/v5/market/tickers?category=spot",))
+        self.assertEqual(vs["bitget_spot"].paths, ("/api/v3/market/tickers?category=SPOT",))
+        self.assertEqual(vs["okx_spot"].paths, ("/api/v5/market/tickers?instType=SPOT",))
+
+    def test_spot_rows_are_kept_only_for_coins_with_a_perpetual(self):
+        snaps = {"binance": {"q": {"X": row(0.0001, 1)}}, "binance_spot": {"q": {"X": srow(), "SPOTONLY": srow()}},
+                 "bybit_spot": {"q": {"SPOTONLY": srow()}}}
+        fs._keep(snaps)
+        self.assertEqual(sorted(snaps["binance_spot"]["q"]), ["X"])            # X kept: perp + spot on one venue
+        self.assertEqual(snaps["bybit_spot"]["q"], {})
+        idr = {"indodax": {"q": {"A": [1], "B": [1]}}, "binance": {"q": {"A": [1]}}}
+        fs._keep(idr)                                                         # the IDR scanner's venues: unchanged rule
+        self.assertEqual(sorted(idr["indodax"]["q"]), ["A"])
+
+
+class Carry1Test(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def report_of(self, specs, hours=96):
+        write_rounds(self.root, specs, hours)
+        return fs.analyse(fs.round_files(self.root), basis_every=1)
+
+    def test_out_of_sample_carry_on_one_venue(self):
+        def bn(t):
+            return {"X": row(0.0003, nxt(t), mark=100.05, index=99.9), "N": row(-0.0002, nxt(t)), "S": row(0.0004, nxt(t)),
+                    "T": row(0.0005, nxt(t))}
+        a = self.report_of({"binance": bn, "binance_spot": lambda t: {"X": srow(), "N": srow(), "T": srow(turn=5e5),
+                                                                      "SP": srow()},
+                            "bybit": lambda t: {"X": row(0.0001, nxt(t))}})
+        c = {(p["base"], p["venue"]): p for p in a["carry1"]}
+        x = c[("X", "binance")]
+        self.assertEqual(x["status"], "ok")
+        self.assertAlmostEqual(x["h1_bps_day"], 9.0, places=6)
+        self.assertAlmostEqual(x["oos_bps_day"], 9.0, places=6)
+        self.assertEqual(x["fee_rt"], 30.0)
+        self.assertAlmostEqual(x["breakeven_days"], 30.0 / 9.0, places=9)
+        self.assertEqual(x["positive_days"], 1.0)
+        self.assertAlmostEqual(x["basis_p50"], 5.0, places=6)                  # perp mark vs spot mid, not the index
+        self.assertAlmostEqual(x["entry_bps_p50"], (100.01 / 99.99 - 1) * 1e4, places=6)
+        self.assertEqual(c[("N", "binance")]["status"], "negative")            # would need to short spot
+        self.assertEqual(c[("T", "binance")]["status"], "liquidity")           # spot turnover below the floor
+        self.assertNotIn(("S", "binance"), c)                                  # no spot market on that venue
+        self.assertNotIn(("SP", "binance"), c)                                 # spot only, no perpetual
+        self.assertNotIn(("X", "bybit"), c)
+        self.assertEqual([p["base"] for p in a["carry1_ranked"]], ["X"])
+        self.assertNotIn("binance_spot", a["venues"])                          # spot is not a funding venue
+        self.assertEqual(len(a["pairs"]), 1)                                   # X binance/bybit only
+        txt = fs.report(a)
+        self.assertIn("## 4. Carry satu venue", txt)
+        self.assertIn("| X | binance |", txt)
+        self.assertIn("perlu short spot", txt)
+
+    def test_before_spot_recording_the_index_stands_in_for_spot(self):
+        a = self.report_of({"binance": lambda t: {"X": row(0.0003, nxt(t), mark=100.03, index=100.0)},
+                            "binance_spot": lambda t: {"X": srow()} if t >= START + 90 * H else None})
+        x = a["carry1"][0]
+        self.assertEqual(x["status"], "ok")
+        self.assertAlmostEqual(x["basis_p10"], 3.0, places=6)                  # index while spot was not recorded
+        self.assertAlmostEqual(x["basis_p90"], 3.0, places=6)                  # spot mid 100.0 later: also 3.0
+
+    def test_no_spot_data_at_all(self):
+        a = self.report_of({"binance": const(0.0003), "bybit": const(0.0001)}, 48)
+        self.assertEqual(a["carry1"], [])
+        self.assertIn("belum ada data spot", fs.report(a))
+
+
+class Forward1Test(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def run_fw(self, specs, hours=144.0, **kw):
+        write_rounds(self.root, specs, hours)
+        return fs.forward(fs.round_files(self.root), CUT1 * 10**6, mode="carry1", **kw)
+
+    def test_rule_and_one_venue_per_coin(self):
+        def bn(t):
+            d = (t - START) // (24 * H)
+            return {"X": row(0.0003, nxt(t)),                                          # 9 bps/day
+                    "Y": row(0.0006, nxt(t), turn=5e6),                                # thin perp: out
+                    "W": row(0.0006 if d == 0 else -0.0001, nxt(t)),                  # positive 1 day of 3: out
+                    "Z": row(0.0006, nxt(t), mark=101.0 if (t // (5 * 60_000)) % 3 == 0 else 100.0),   # wide: out
+                    "L": row(0.0009, nxt(t)),                                          # spot only after the cut: out
+                    "Q": row(-0.0001 if t < CUT1 else 0.0030, nxt(t)),                # positive only after: never
+                    "F": row(0.0020, nxt(t) + (4 * H if (t // (5 * 60_000)) % 2 else 0),   # two contracts, one name
+                             8.0 if (t // (5 * 60_000)) % 2 else 4.0)}
+        def bns(t):
+            s = {k: srow() for k in "XYWZQF"}
+            s["Y"] = srow()
+            if t >= CUT1:
+                s["L"] = srow()
+            return s
+        fw = self.run_fw({"binance": bn, "binance_spot": bns,
+                          "bybit": lambda t: {"X": row(0.0004, nxt(t)), "V": row(0.0010, nxt(t))},
+                          "bybit_spot": lambda t: {"X": srow(), "V": srow(turn=1e6)}})              # V thin spot: out
+        self.assertEqual([(p["base"], p["short"], p["long"]) for p in fw["selected"]], [("X", "bybit", "bybit_spot")])
+        self.assertAlmostEqual(fw["selected"][0]["spread_bps_day"], 12.0, places=6)
+        self.assertEqual(fw["candidates"], 2)                                  # X on binance and on bybit
+        self.assertEqual(fw["mode"], "carry1")
+        self.assertEqual(fw["ambiguous"], 1)
+
+    def test_mostly_positive_days_with_a_negative_mean_are_not_selected(self):
+        tr = fs.Track()
+        D = 24 * H
+        tr.settles = [(START + d * D + 8 * H, 0.00001, 8.0) for d in range(5)] + [(START + 2 * D + 16 * H, -0.0010, 8.0)]
+        bs = [(0.0, 1.0)] * 10
+        turn = {("binance", "X"): 1e9, ("binance_spot", "X"): 1e9}
+        self.assertEqual(fs._positive_days(tr, START, START + 5 * D), 0.8)
+        self.assertIsNone(fs._select1("binance", "X", tr, turn, bs, START, START + 5 * D, dict(fs.FWD1_RULE)))
+
+    def test_pnl_entry_exit_and_venue_fee(self):
+        fw = self.run_fw({"binance": lambda t: {"X": row(0.0003, nxt(t), bid=100.00, ask=100.02)},
+                          "binance_spot": lambda t: {"X": srow(99.99, 100.01)}}, capital=1000.0)
+        p = fw["selected"][0]
+        self.assertTrue(p["entered"])
+        self.assertEqual(p["n_settles"], (8, 0))
+        self.assertAlmostEqual(p["funding_bps"], 24.0, places=6)               # 8 x 3 bps, the spot leg pays nothing
+        price = ((100.00 - 100.02) / 100.00 + (99.99 - 100.01) / 100.01) * 1e4   # sell perp bid, buy spot ask; reverse
+        self.assertAlmostEqual(p["price_bps"], price, places=6)
+        self.assertEqual(p["fee_bps"], 30.0)
+        self.assertAlmostEqual(p["net_bps"], 24.0 + price - 30.0, places=6)
+        self.assertAlmostEqual(fw["per_leg_usd"], 500.0, places=9)
+        self.assertEqual(p["adv_long"], 0.0)
+
+    def test_report_and_cli(self):
+        write_rounds(self.root, {"binance": const(0.0003), "binance_spot": lambda t: {"X": srow()}}, 144)
+        txt = fs.report_forward(fs.forward(fs.round_files(self.root), CUT1 * 10**6, mode="carry1"))
+        for s in ("carry satu venue", "## 1. Pasangan terpilih", "| X | binance |", "## 3. Portofolio"):
+            self.assertIn(s, txt)
+        ok = subprocess.run([sys.executable, TOOL, "--report", self.root, "--forward-from", "2026-12-04T00:01Z",
+                             "--carry1"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("carry satu venue", ok.stdout)
+        bad = subprocess.run([sys.executable, TOOL, "--report", self.root, "--carry1"], capture_output=True, text=True,
+                             timeout=60)
+        self.assertEqual(bad.returncode, 2)
