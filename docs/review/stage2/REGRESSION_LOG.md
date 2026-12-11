@@ -243,3 +243,15 @@ koin bentrok di seleksi carry (tes koin bentrok), dan satu pola mutan salah tuli
 spot-saja). Putaran akhir **21/22**; satu mutan setara: penjaga "leg spot tidak di-observe" — Track yang menerima label
 `None` tidak pernah mencatat settlement, jadi hasilnya sama; penjaga dipertahankan untuk kejelasan. Suite penuh hijau
 (322 tes).
+
+## Jalur 3 — kedalaman Indodax, kapasitas, pajak (basis main `dcd3104`, setelah PR #27)
+
+Tes ditulis dulu: 12 merah (parser depth, batas level, venue di dalam batas permintaan, jalan dua buku, lintas level
+USDT, batas Binance, pajak, tidak ada yang diambil, satu kejadian dihitung sekali, pajak di net dan kapasitas, tanpa data
+kedalaman, opsi CLI). Dua ekspektasi tes builder salah: harga 1.030.000/1.035.000 ternyata tetap untung dengan pajak
+21 + 100 (diganti 1.022.000/1.024.000; margin dihitung ulang dan dicetak), dan tes pajak memanggil `build()` dua kali
+pada folder yang sama sehingga round tertulis dobel (diubah: tulis sekali, analisis dua kali). Sebelum mutation: cabang
+`else: close()` dibuang karena mubazir (round rugi tidak memperbarui `last_n`); tes round tanpa buku USDT, koin
+maintenance, dan opsi pajak tercetak. Mutation 16/18 → **18/19**: selamat = level harga nol di parser (tes ditambah);
+satu mutan setara — batas koin per level USDT tanpa faktor fee tetap konvergen ke alokasi yang sama karena loop
+mengulang di level yang sama sampai sisanya habis. Suite penuh hijau.
