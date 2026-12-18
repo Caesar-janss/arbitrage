@@ -255,3 +255,10 @@ pada folder yang sama sehingga round tertulis dobel (diubah: tulis sekali, anali
 maintenance, dan opsi pajak tercetak. Mutation 16/18 → **18/19**: selamat = level harga nol di parser (tes ditambah);
 satu mutan setara — batas koin per level USDT tanpa faktor fee tetap konvergen ke alokasi yang sama karena loop
 mengulang di level yang sama sampai sisanya habis. Suite penuh hijau.
+
+## Jalur 1 — skenario likuidasi uji ke depan (B-22) (basis main `a5335ff`, setelah PR #28)
+
+Tes ditulis dulu: 3 merah (dua skenario setelah squeeze, di bawah ambang tidak berubah, carry satu venue memakai bid spot),
+lalu satu tes tambahan (tidak ada bid long pada round likuidasi → skenario tutup jatuh ke skenario tahan; state internal
+tidak bocor). Mutation 8/9: ambang 0,90 → 0,89 selamat karena tes "di bawah ambang" memakai puncak 189, dan 189/100 − 1 di
+floating point = 0,8899999… — tes dipindah ke 189,9 → **9/9**. Suite penuh hijau.

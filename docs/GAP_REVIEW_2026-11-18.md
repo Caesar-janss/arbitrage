@@ -155,3 +155,8 @@ ditutup seperti spot, dan sisa jalur adalah funding/carry (rendah, stabil, berga
 - 2026-12-11: jalur 3 — lonjakan IDR terbukti premi lokal (kurs koin dalam rupiah, bukan data basi) dan bertahan pada
   skenario pajak penuh untuk BTC (±5 episode/hari). Perekam kedalaman Indodax dan laporan kapasitas ditambahkan
   (`docs/STAGE2_IDR_SCANNER.md` §9–10); keputusan ±21 Des. Pajak (B-21) kini bagian dari kriteria semua jalur.
+- 2026-12-18: **uji ke depan funding silang venue gagal** (−$1,51 pada $1.000 dalam 10,5 hari sebelum likuidasi; tiga leg
+  short naik > 120 % → terlikuidasi pada 1×, B-22) dan **kapasitas IDR terlalu kecil** ($7,75/hari tanpa pajak, $0,18/hari
+  dengan pajak, batas atas). Usulan: jalur 1 silang venue dan jalur 3 ditutup; carry satu venue dinilai 2026-12-21. Bila
+  carry juga gagal → proyek berhenti sesuai batas 2026-12-29: hentikan scanner, simpan laporan dan dokumen, hapus md-tokyo
+  (reuztiz tidak disentuh).
