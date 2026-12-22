@@ -160,3 +160,6 @@ ditutup seperti spot, dan sisa jalur adalah funding/carry (rendah, stabil, berga
   dengan pajak, batas atas). Usulan: jalur 1 silang venue dan jalur 3 ditutup; carry satu venue dinilai 2026-12-21. Bila
   carry juga gagal → proyek berhenti sesuai batas 2026-12-29: hentikan scanner, simpan laporan dan dokumen, hapus md-tokyo
   (reuztiz tidak disentuh).
+- 2026-12-22: uji ke depan terakhir gagal (silang venue −$5,33 / −$74,60 dengan likuidasi; carry satu venue −$0,19 /
+  −$35,61). **Jansen: proyek ditutup; md-tokyo dihapus beserta disk** (`docs/STAGE2_CONCLUSION.md`). G-18 (pajak) dan G-19
+  (IP statis, API key) tidak lagi diperlukan; G-20 (tier fee) tidak relevan; G-23 (repo privat) tetap disarankan.
