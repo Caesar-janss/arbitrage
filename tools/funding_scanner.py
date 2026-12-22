@@ -78,6 +78,9 @@ SPOT = "_spot"         # venue-name suffix of a spot market (rows: funding field
 # 2 x (spot 10 + perp 5 / 5.5 / 6 / 5). Assumption until the account's fee tiers are confirmed (G-20).
 FEE1_RT_BPS = {"binance": 30.0, "bybit": 31.0, "bitget": 32.0, "okx": 30.0}
 FEE1_DEFAULT_BPS = 30.0
+# A short leg at leverage 1x is liquidated when the mark rises by about (1 - mm) / (1 + mm): ~98 % at a 1 % maintenance
+# margin, ~90 % at 5 % (small caps). 0.90 is the conservative side. A long leg at 1x is practically never liquidated.
+LIQ_1X = 0.90
 _MULT = re.compile(r"^(1000000|100000|10000|1000|1M)([A-Z].*)$")
 
 
@@ -931,10 +934,17 @@ def forward(files: list, cut_ns: int, capital: float = 1000.0, fee_rt_bps: float
     del sel
     _evaluate(files, cut_ns, fw, fee_rt_bps, progress)
     ent = [p for p in fw["selected"] if p["entered"]]
+    fw.update(n_liq=0, usd_liq_hold=0.0, usd_liq_close=0.0)
     if ent:
         n_leg = capital / (2 * len(ent))
         fw["per_leg_usd"] = n_leg
         fw["usd_total"] = sum(p["net_bps"] for p in ent) / 1e4 * n_leg
+        fw["n_liq"] = sum(1 for p in ent if p["liq_ns"] is not None)
+        hold = [p["net_bps"] if p["liq_ns"] is None else p["net_liq_hold"] for p in ent]
+        close = [p["net_bps"] if p["liq_ns"] is None else (p["net_liq_close"] if p["net_liq_close"] is not None
+                                                            else p["net_liq_hold"]) for p in ent]
+        fw["usd_liq_hold"] = sum(hold) / 1e4 * n_leg
+        fw["usd_liq_close"] = sum(close) / 1e4 * n_leg
         days = sorted({d["day"] for p in ent for d in p["daily"]})
         for day in days:
             usd = 0.0
@@ -959,7 +969,7 @@ def _evaluate(files: list, cut_ns: int, fw: dict, fee: float, progress=None) -> 
         need[(p["long"], p["base"])] = Track()
         p.update(entered=False, entry_ns=None, exit_ns=None, adv_short=0.0, adv_long=0.0, funding_bps=None,
                  price_bps=None, fee_bps=p.get("fee_rt", fee), net_bps=None, n_settles=(0, 0), missed=0, daily=[],
-                 _days={})
+                 _days={}, _liq=None, liq_ns=None, net_liq_hold=None, net_liq_close=None)
     n = 0
     for path in files:
         for ns, payload in md.read_file(path):
@@ -990,6 +1000,8 @@ def _evaluate(files: list, cut_ns: int, fw: dict, fee: float, progress=None) -> 
                     p.update(entered=True, entry_ns=t_ns, _in=(rs[R_BID], rl[R_ASK]), _m0=(rs[R_MARK], rl[R_MARK]))
                 if rs[R_MARK]:
                     p["adv_short"] = max(p["adv_short"], rs[R_MARK] / p["_m0"][0] - 1)
+                    if p["_liq"] is None and rs[R_MARK] / p["_m0"][0] - 1 >= LIQ_1X:
+                        p["_liq"] = (t_ns, rl[R_BID])               # short leg liquidated; the long's bid right then
                 if rl[R_MARK] and p["_m0"][1]:
                     p["adv_long"] = max(p["adv_long"], 1 - rl[R_MARK] / p["_m0"][1])
                 if rs[R_ASK] and rl[R_BID]:
@@ -999,7 +1011,7 @@ def _evaluate(files: list, cut_ns: int, fw: dict, fee: float, progress=None) -> 
             if progress and n % 2000 == 0:
                 progress(f"… evaluasi {n:,} rounds, until {md.utc(t_ns)}")
     for p in sel:
-        days = p.pop("_days")
+        days, liq = p.pop("_days"), p.pop("_liq")
         if not p["entered"] or p["exit_ns"] is None:
             p["entered"] = False
             continue
@@ -1029,6 +1041,14 @@ def _evaluate(files: list, cut_ns: int, fw: dict, fee: float, progress=None) -> 
         for day, (t_end, out_s, out_l) in sorted(days.items()):
             f = funding(t_end)
             p["daily"].append({"day": day, "funding_bps": f, "net_bps": f + price(out_s, out_l) - fee_p})
+        if liq is not None:
+            lt = liq[0] // 1_000_000
+            f_liq = funding(lt)
+            after = (sum(r for T, r, _ in tl.settles if lt < T <= x)
+                     + sum(1 for T in tl.missed_at if lt < T <= x) * mean_l) * 1e4    # the long keeps paying its funding
+            p["liq_ns"] = liq[0]
+            p["net_liq_hold"] = f_liq - after - 1e4 + (p["_out"][1] - in_l) / in_l * 1e4 - fee_p
+            p["net_liq_close"] = (f_liq - 1e4 + (liq[1] - in_l) / in_l * 1e4 - fee_p) if liq[1] else None
 
 
 def _usd(x: float) -> str:
@@ -1094,7 +1114,21 @@ def report_forward(fw: dict) -> str:
             "sekitar 50 % sudah cukup untuk melikuidasi leg short pada leverage 2× (pada 1× mendekati 100 %); angka ini menentukan "
             "berapa margin cadangan yang perlu." + (" Carry satu venue: leg long adalah spot (tanpa funding, tanpa "
             "likuidasi); bila spot tidak dihitung sebagai jaminan margin di akun itu, margin perp sendiri harus menahan gerak "
-            "merugikan leg short." if c1 else ""), "", "## 3. Portofolio", ""]
+            "merugikan leg short." if c1 else ""), ""]
+    liq = [p for p in fw["selected"] if p.get("entered") and p.get("liq_ns") is not None]
+    out += [f"### Skenario likuidasi leg short pada leverage 1× (gerak naik ≥ {100 * LIQ_1X:.0f} %)", ""]
+    if liq:
+        out += ["| Koin | Short / long | Likuidasi (UTC) | Net bila leg long ditahan | Net bila leg long ditutup saat itu |",
+                "|---|---|---|---|---|"]
+        for p in liq:
+            out.append(f"| {p['base']} | {p['short']} / {p['long']} | {md.utc(p['liq_ns'])} | {p['net_liq_hold']:.1f} | "
+                       f"{_n(p['net_liq_close'], '{:.1f}')} |")
+        out += ["", "Leg short kehilangan seluruh marginnya (−10.000 bps dari notional leg). **Ditahan**: leg long tetap "
+                "terbuka sampai akhir data (membayar/menerima funding-nya sendiri, harga sampai round terakhir). "
+                "**Ditutup**: leg long dijual di bid pada round likuidasi (butuh bot). Biaya likuidasi venue belum masuk.", ""]
+    else:
+        out += ["Tidak ada leg short yang mencapai batas likuidasi.", ""]
+    out += ["## 3. Portofolio", ""]
     if fw["per_leg_usd"] is None:
         out += ["Belum ada pasangan yang masuk.", ""]
     else:
@@ -1103,6 +1137,8 @@ def report_forward(fw: dict) -> str:
                 f"- Net bila semua ditutup di akhir data: **{_usd(fw['usd_total'])}**"
                 + (f" = {_usd(fw['usd_per_day'])}/hari = {fw['pct_year']:.1f} %/tahun dari modal."
                    if fw["usd_per_day"] is not None else "."),
+                f"- Dengan likuidasi leg short 1× ({fw['n_liq']} pasangan): **{_usd(fw['usd_liq_hold'])}** bila leg long "
+                f"ditahan, **{_usd(fw['usd_liq_close'])}** bila leg long ditutup saat likuidasi.",
                 "- Fee buka + tutup sudah dipotong penuh walau jendela pendek: hasil hari-hari pertama tampak lebih buruk "
                 "daripada posisi yang ditahan lama.", ""]
     out += ["## 4. Per hari (net portofolio bila ditutup di akhir hari itu)", "", "| Hari | $ |", "|---|---|"]

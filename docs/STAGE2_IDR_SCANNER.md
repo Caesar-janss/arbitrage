@@ -120,3 +120,16 @@ pendek terlewat); biaya dan waktu transfer untuk menyeimbangkan inventori belum 
 **Kriteria (usulan; keputusan Jansen ±21 Des, setelah ±7 hari data kedalaman):** $/hari pada skenario pajak penuh (21 +
 100) cukup besar untuk membayar waktu membangun eksekusi (akun Indodax, bot, inventori di dua venue) dan risiko transfer;
 bukan bergantung pada satu atau dua kejadian. Bila tidak, jalur 3 ditutup.
+
+## 11. Hasil kapasitas (2026-12-18) — gagal
+
+Data kedalaman 163,6 jam (2026-12-11 → 2026-12-18), 7 koin + USDT/IDR:
+
+| Skenario | Total | $/hari | Komposisi |
+|---|---|---|---|
+| tanpa pajak (fee 50 bps) | $52,85 | **$7,75** | STRK 159 kejadian tetapi median $0,01; XRP 1 kejadian $13,48 (25 % total); BTC 7 kejadian, terbesar $3,32 pada notional $3.070 |
+| pajak penuh (21 + 100 bps) | $1,21 | **$0,18** | hanya STRK |
+
+Itu batas atas: eksekusi sempurna di round terbaik, buku USDT/IDR dihitung per koin, tanpa biaya transfer untuk
+menyeimbangkan inventori, tanpa bot dan akun. **Bacaan**: premi lokal di ticker nyata (§9), tetapi tipis — di belakang
+harga teratas hampir tidak ada ukuran; pelaku lokal sudah mengambil yang besar. **Usulan keputusan jalur 3: ditutup.**

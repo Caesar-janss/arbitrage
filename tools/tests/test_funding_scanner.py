@@ -975,3 +975,68 @@ class Forward1Test(unittest.TestCase):
         bad = subprocess.run([sys.executable, TOOL, "--report", self.root, "--carry1"], capture_output=True, text=True,
                              timeout=60)
         self.assertEqual(bad.returncode, 2)
+
+
+# ── forward test: a short leg at 1x is liquidated near +90 % (2026-12-18: FIGHT +121 %, RIVER +144 %, BTW +151 %) ─────
+class LiquidationTest(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def spike(self, rate, t, lo=CUT + 24 * H, hi=CUT + 25 * H, peak=200.0):
+        if lo <= t < hi:
+            return row(rate, nxt(t), mark=peak, bid=peak - 0.01, ask=peak + 0.01)
+        return row(rate, nxt(t))
+
+    def test_both_scenarios_after_a_short_squeeze(self):
+        write_rounds(self.root, {"binance": lambda t: {"X": self.spike(0.0003, t)},
+                                 "bybit": lambda t: {"X": self.spike(0.0001, t)}}, 144)
+        fw = fs.forward(fs.round_files(self.root), CUT * 10**6)
+        p = fw["selected"][0]
+        self.assertEqual(p["liq_ns"], (CUT + 24 * H) * 10**6)
+        hold_long = (99.99 / 100.01 - 1) * 1e4                                # long kept to the end: price came back
+        self.assertAlmostEqual(p["net_liq_hold"], (3 * 3 - 3 * 1) - 5 * 1 - 1e4 + hold_long - 22, places=6)
+        close_long = (199.99 / 100.01 - 1) * 1e4                              # long closed at the liquidation round
+        self.assertAlmostEqual(p["net_liq_close"], (3 * 3 - 3 * 1) - 1e4 + close_long - 22, places=6)
+        self.assertEqual(fw["n_liq"], 1)
+        self.assertAlmostEqual(fw["usd_liq_hold"], p["net_liq_hold"] / 1e4 * fw["per_leg_usd"], places=9)
+        self.assertAlmostEqual(fw["usd_liq_close"], p["net_liq_close"] / 1e4 * fw["per_leg_usd"], places=9)
+        txt = fs.report_forward(fw)
+        self.assertIn("Skenario likuidasi", txt)
+        self.assertIn("| X | binance / bybit | 2026-12-05", txt)
+
+    def test_below_the_threshold_nothing_changes(self):
+        write_rounds(self.root, {"binance": lambda t: {"X": self.spike(0.0003, t, peak=189.9)},
+                                 "bybit": const(0.0001)}, 144)
+        fw = fs.forward(fs.round_files(self.root), CUT * 10**6)
+        p = fw["selected"][0]
+        self.assertIsNone(p["liq_ns"])
+        self.assertEqual(fw["n_liq"], 0)
+        self.assertAlmostEqual(fw["usd_liq_hold"], fw["usd_total"], places=12)
+        self.assertAlmostEqual(fw["usd_liq_close"], fw["usd_total"], places=12)
+
+    def test_no_long_bid_at_liquidation_falls_back_to_holding(self):
+        def by(t):
+            r = self.spike(0.0001, t)
+            if CUT + 24 * H <= t < CUT + 25 * H:
+                r[fs.R_BID] = None
+            return {"X": r}
+        write_rounds(self.root, {"binance": lambda t: {"X": self.spike(0.0003, t)}, "bybit": by}, 144)
+        fw = fs.forward(fs.round_files(self.root), CUT * 10**6)
+        p = fw["selected"][0]
+        self.assertIsNone(p["net_liq_close"])
+        self.assertAlmostEqual(fw["usd_liq_close"], fw["usd_liq_hold"], places=12)
+        self.assertNotIn("_liq", p)
+
+    def test_carry_on_one_venue_uses_the_spot_bid_at_liquidation(self):
+        def bns(t):
+            return {"X": srow(199.99, 200.01)} if CUT1 + 24 * H <= t < CUT1 + 25 * H else {"X": srow()}
+        write_rounds(self.root, {"binance": lambda t: {"X": self.spike(0.0003, t, CUT1 + 24 * H, CUT1 + 25 * H)},
+                                 "binance_spot": bns}, 144)
+        fw = fs.forward(fs.round_files(self.root), CUT1 * 10**6, mode="carry1")
+        p = fw["selected"][0]
+        self.assertEqual(p["liq_ns"], (CUT1 + 24 * H) * 10**6)
+        self.assertAlmostEqual(p["net_liq_close"], 3 * 3 - 1e4 + (199.99 / 100.01 - 1) * 1e4 - 30, places=6)
+        self.assertAlmostEqual(p["net_liq_hold"], 3 * 3 - 1e4 + (99.99 / 100.01 - 1) * 1e4 - 30, places=6)

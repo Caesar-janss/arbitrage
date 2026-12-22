@@ -81,9 +81,9 @@ Bila tidak ada, jalur 1 ditutup.
 
 ## 6. Tes
 
-`tools/tests/test_funding_scanner.py` (81 tes; parser dengan field dari dokumen resmi, scanner dengan fetcher palsu,
+`tools/tests/test_funding_scanner.py` (85 tes; parser dengan field dari dokumen resmi, scanner dengan fetcher palsu,
 settlement, panjang periode dari jarak label (B-16), sampel basis berbatas, out-of-sample, uji ke depan, filter, laporan,
-CLI). Mutation 31/31 + 5/5 (OKX), lalu 22/22 untuk B-16 dan uji ke depan, lalu 16/16 untuk B-19/B-20, lalu 21/22 untuk spot dan carry satu venue (1 mutan setara)
+CLI). Mutation 31/31 + 5/5 (OKX), lalu 22/22 untuk B-16 dan uji ke depan, lalu 16/16 untuk B-19/B-20, lalu 21/22 untuk spot dan carry satu venue (1 mutan setara), lalu 9/9 untuk skenario likuidasi
 (`docs/review/stage2/REGRESSION_LOG.md`).
 
 ## 7. Probe pertama di md-tokyo (2026-12-01)
@@ -186,3 +186,30 @@ itu, margin perp sendiri yang harus menahannya.
 **Kriteria (usulan; keputusan Jansen ±21 Des)**: sama dengan §9 — net portofolio sesudah fee positif pada hari-hari biasa,
 tidak bergantung pada satu koin, dibanding imbal hasil berisiko lebih rendah (bukan biaya VM, karena carry tidak butuh
 kecepatan atau bot).
+
+## 11. Hasil uji ke depan silang venue (2026-12-18) — gagal
+
+Seleksi 2026-12-01 → 2026-12-07 15:00Z, evaluasi 252 jam (10,5 hari), aturan terkunci (§9), modal $1.000, 10 pasangan,
+$50 per leg:
+
+| Koin | Short / long | Net (bps) | Gerak naik maks leg short |
+|---|---|---|---|
+| FIGHT | binance / bybit | +196,5 | **121 %** |
+| POWER | binance / bitget | +122,5 | 23 % |
+| ESPORTS | binance / bybit | +73,8 | 31 % |
+| ALGO | bybit / okx | +29,9 | 3 % |
+| PEPE | bybit / binance | +14,8 | 8 % |
+| ESP | bybit / okx | +0,9 | 11 % |
+| ERA | binance / bybit | −22,2 | 2 % |
+| CKB | bitget / bybit | −25,0 | 14 % |
+| RIVER | binance / okx | −113,1 | **144 %** |
+| BTW | binance / okx | **−580,0** | **151 %** |
+
+- Portofolio: **−$1,51 = −5,2 %/tahun**; hanya 1 dari 12 hari positif (2026-12-11).
+- Angka itu masih optimis: tiga leg short naik > 120 %, jadi pada leverage 1× sudah **terlikuidasi**. Laporan versi
+  2026-12-18 menghitungnya (`LIQ_1X` = 90 %; leg long ditahan atau ditutup saat likuidasi; B-22). BTW juga
+  menunjukkan risiko lain: funding berbalik negatif dan Binance mempercepat settlement (167 vs 77 di OKX).
+- **Bacaan**: funding tertinggi = posisi short paling padat = risiko squeeze paling besar. Selisih funding adalah bayaran
+  untuk menanggung risiko itu; setelah fee dan kejadian buruk, sisanya negatif. Koin besar yang aman (PEPE, ALGO)
+  memberi hanya ±3–5 %/tahun dari modal — itu pun dipilih sesudah melihat hasil.
+- **Usulan keputusan jalur 1 (silang venue): ditutup.** Carry satu venue (§10) tetap dinilai 2026-12-21.
