@@ -213,3 +213,17 @@ $50 per leg:
   untuk menanggung risiko itu; setelah fee dan kejadian buruk, sisanya negatif. Koin besar yang aman (PEPE, ALGO)
   memberi hanya ±3–5 %/tahun dari modal — itu pun dipilih sesudah melihat hasil.
 - **Usulan keputusan jalur 1 (silang venue): ditutup.** Carry satu venue (§10) tetap dinilai 2026-12-21.
+
+## 12. Hasil akhir uji ke depan (2026-12-22) — gagal, proyek ditutup
+
+Laporan dengan skenario likuidasi (`LIQ_1X` 90 %, B-22), modal $1.000:
+
+| Uji | Evaluasi | Tanpa likuidasi | Likuidasi, leg long ditahan | Likuidasi, leg long ditutup | Terlikuidasi |
+|---|---|---|---|---|---|
+| Silang venue (§9) | 2026-12-07 15:00Z → 12-22, 348 jam | −$5,33 (−13,4 %/tahun) | −$74,60 | −$12,43 | FIGHT, RIVER, BTW (semua 2026-12-11) |
+| Carry satu venue (§10) | 2026-12-14 → 12-22, 195 jam | −$0,19 (−0,9 %/tahun) | −$35,61 | −$12,54 | INIT (2026-12-19) |
+
+Carry satu venue: funding seleksi hanya 1,8–12 bps/hari (pasar turun), di bawah fee 30 bps dalam seminggu; EDEN −1.318
+bps dan PI −198 bps karena funding berbalik (EDEN: settlement dipercepat, 135 kali); satu-satunya untung nyata PIEVERSE
++79 bps. Angka INIT +1.521 bps tanpa likuidasi tidak realistis (leg short naik 121 %). Silang venue memburuk dari −$1,51
+(10,5 hari) ke −$5,33 (14,5 hari); BTW −1.451 bps. Kesimpulan: `docs/STAGE2_CONCLUSION.md`.
