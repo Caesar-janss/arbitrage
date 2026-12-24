@@ -1,0 +1,15 @@
+name: trend-paper
+# Weekly paper test of the locked BTC+ETH trend rule. Public prices only: no keys, no orders, nothing is written back.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "37 1 * * 2"   # Tuesday 01:37 UTC (08:37 WIB), after Monday's close
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/trend_paper.py --capital 1000
