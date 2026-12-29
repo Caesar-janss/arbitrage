@@ -1,5 +1,6 @@
 name: trend-paper
-# Weekly paper test of the locked BTC+ETH trend rule. Public prices only: no keys, no orders, nothing is written back.
+# Weekly paper test of the locked BTC+ETH trend rule, and a BTC/ETH funding watch. Public prices only: no keys, no
+# orders. The only thing written is one GitHub issue when funding is high enough to review carry.
 on:
   workflow_dispatch:
   schedule:
@@ -13,3 +14,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 tools/trend_paper.py --capital 1000
+  funding:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: watch
+        run: python3 tools/funding_watch.py
+      - name: Open one issue when carry is worth a review
+        if: steps.watch.outputs.alert == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Funding BTC/ETH tinggi: tinjau carry"
+        run: |
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq length)
+          if [ "$n" = "0" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" \
+              --body "Batas terlampaui. Rincian: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Ini ajakan meninjau, bukan sinyal beli. Tutup issue ini setelah ditinjau."
+          fi

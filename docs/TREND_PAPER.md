@@ -29,3 +29,12 @@ Mengubah aturan = nama baru dan tanggal mulai baru.
 ## Menjalankan
 GitHub → Actions → `trend-paper` → Run workflow; otomatis tiap Selasa 01:37 UTC. Hasil di ringkasan run. Lokal:
 `python3 tools/trend_paper.py`. Data Coinbase, dicocokkan dengan Kraken (beda > 2 % atau hari hilang → berhenti).
+
+## Hasil pertama (2026-05-24 → 2026-12-27, 218 hari yang belum pernah dilihat)
+Trend +1,1 % (turun terdalam −16,0 %); BTC ukuran diatur −35,8 % (−50,0 %); BTC beli & tahan −35,7 % (−50,3 %). Lolos kedua
+batas. Sebelum pajak; pasar jatuh adalah kondisi terbaik bagi aturan ini, jadi bukan bukti profit.
+
+## Pantauan funding (sejak 2026-12-29)
+`tools/funding_watch.py`, workflow yang sama: funding BTC/ETH yang sudah settle 30 hari terakhir di OKX dan Bitget. Bila ≥ 20 %
+per tahun dan positif ≥ 80 % settlement → satu issue GitHub dibuka untuk meninjau carry. Bukan sinyal beli: fee, pajak (G-18),
+dan margin untuk lonjakan harga tetap harus dihitung dulu.
